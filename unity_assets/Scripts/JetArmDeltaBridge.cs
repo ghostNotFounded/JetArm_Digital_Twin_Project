@@ -39,6 +39,10 @@ public class JetArmDeltaBridge : MonoBehaviour
     [Tooltip("Force a full absolute keyframe snapshot every N updates to guarantee zero drift")]
     public int keyframeInterval = 50;
 
+    [Header("Telemetry HUD")]
+    [Tooltip("Show live telemetry status in top-left corner")]
+    public bool showBridgeHUD = true;
+
     [Header("Joint References (Base to Tip)")]
     public ArticulationBody joint1_BaseYaw;
     public ArticulationBody joint2_ShoulderPitch;
@@ -48,14 +52,46 @@ public class JetArmDeltaBridge : MonoBehaviour
     [Range(0f, 1f)] public float gripperState = 0.5f;
 
     private UdpClient udpClient;
+    private JetArmController controller;
     private float[] prevAngles = new float[6];
     private float updateTimer = 0f;
     private int packetCounter = 0;
+    private int transmittedDeltaCount = 0;
+    private string lastPacketType = "None";
+
+    private void Awake()
+    {
+        AutoDiscoverJoints();
+    }
 
     private void Start()
     {
         udpClient = new UdpClient();
+        AutoDiscoverJoints();
         InitializeCurrentAngles();
+    }
+
+    public void AutoDiscoverJoints()
+    {
+        if (controller == null)
+            controller = GetComponent<JetArmController>() ?? GetComponentInParent<JetArmController>() ?? GetComponentInChildren<JetArmController>();
+
+        if (joint1_BaseYaw == null || joint2_ShoulderPitch == null || joint3_ElbowPitch == null ||
+            joint4_WristPitch == null || joint5_WristRoll == null)
+        {
+            var bodies = GetComponentsInChildren<ArticulationBody>(true);
+            foreach (var b in bodies)
+            {
+                switch (b.name)
+                {
+                    case "link1": if (joint1_BaseYaw == null) joint1_BaseYaw = b; break;
+                    case "link2": if (joint2_ShoulderPitch == null) joint2_ShoulderPitch = b; break;
+                    case "link3": if (joint3_ElbowPitch == null) joint3_ElbowPitch = b; break;
+                    case "link4": if (joint4_WristPitch == null) joint4_WristPitch = b; break;
+                    case "link5": if (joint5_WristRoll == null) joint5_WristRoll = b; break;
+                }
+            }
+        }
     }
 
     private void OnDestroy()
@@ -75,6 +111,11 @@ public class JetArmDeltaBridge : MonoBehaviour
 
     private float[] ReadCurrentAngles()
     {
+        if (controller != null)
+        {
+            gripperState = controller.gripperOpen;
+        }
+
         float[] angles = new float[6];
         angles[0] = joint1_BaseYaw != null ? joint1_BaseYaw.jointPosition[0] * Mathf.Rad2Deg : 0f;
         angles[1] = joint2_ShoulderPitch != null ? joint2_ShoulderPitch.jointPosition[0] * Mathf.Rad2Deg : 0f;
@@ -168,6 +209,8 @@ public class JetArmDeltaBridge : MonoBehaviour
         }
 
         udpClient.Send(packet, packet.Length, targetIp, targetPort);
+        transmittedDeltaCount++;
+        lastPacketType = "Binary Delta";
     }
 
     private void SendJsonDelta(byte mask, short[] deltas, float duration)
@@ -195,5 +238,23 @@ public class JetArmDeltaBridge : MonoBehaviour
 
         byte[] payload = Encoding.UTF8.GetBytes(sb.ToString());
         udpClient.Send(payload, payload.Length, targetIp, targetPort);
+        transmittedDeltaCount++;
+        lastPacketType = "JSON Delta";
+    }
+
+    private void OnGUI()
+    {
+        if (!showBridgeHUD) return;
+
+        float width = 300;
+        float height = 95;
+        Rect hudRect = new Rect(16, 16, width, height);
+
+        GUI.Box(hudRect, "<b>JetArm ROS 2 Delta Bridge</b>");
+        GUILayout.BeginArea(new Rect(hudRect.x + 10, hudRect.y + 22, width - 20, height - 26));
+        GUILayout.Label($"<b>Target:</b> {targetIp}:{targetPort} ({(useBinaryDelta ? "Binary" : "JSON")})");
+        GUILayout.Label($"<b>Sync Rate:</b> {updateFrequency:F0} Hz | Deadband: {deadbandDegrees:F2}°");
+        GUILayout.Label($"<b>Deltas Dispatched:</b> {transmittedDeltaCount} (Arm ID: {robotId})");
+        GUILayout.EndArea();
     }
 }

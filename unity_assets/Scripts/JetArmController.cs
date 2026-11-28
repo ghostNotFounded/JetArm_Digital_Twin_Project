@@ -50,6 +50,11 @@ public class JetArmController : MonoBehaviour
     [Range(-120f, 120f)] public float joint5_WristRoll = 0f;
     [Range(0f, 1f)] public float gripperOpen = 0.5f; // 0 = closed, 1 = open
 
+    [Header("On-Screen Interactive UI & Controls")]
+    [Tooltip("Display an on-screen interactive control panel with draggable sliders in the Game view")]
+    public bool showOnScreenUI = true;
+    public KeyCode toggleUIKey = KeyCode.U;
+
     [Header("Keyboard Teleop Settings")]
     public bool enableKeyboardControl = true;
     public float manualSpeed = 45f; // deg/sec
@@ -232,6 +237,75 @@ public class JetArmController : MonoBehaviour
         {
             UpdateJointTargets();
         }
+    }
+
+    private void OnGUI()
+    {
+        if (Event.current.type == EventType.KeyDown && Event.current.keyCode == toggleUIKey)
+        {
+            showOnScreenUI = !showOnScreenUI;
+        }
+
+        if (!showOnScreenUI) return;
+
+        float panelWidth = 340;
+        float panelHeight = 350;
+        float margin = 16;
+        Rect panelRect = new Rect(Screen.width - panelWidth - margin, margin, panelWidth, panelHeight);
+
+        GUI.Box(panelRect, "<b>JetArm Digital Twin Control Panel</b>");
+        GUILayout.BeginArea(new Rect(panelRect.x + 12, panelRect.y + 26, panelWidth - 24, panelHeight - 32));
+
+        GUILayout.Label($"<b>Mode:</b> {(enableKeyboardControl ? "<color=#4cd137>Interactive Teleop (Active)</color>" : "<color=#fbc531>RL Inference</color>")}");
+
+        // J1 Slider
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"J1 (Base Yaw): {joint1_BaseYaw:F1}°", GUILayout.Width(140));
+        joint1_BaseYaw = GUILayout.HorizontalSlider(joint1_BaseYaw, -135f, 135f);
+        GUILayout.EndHorizontal();
+
+        // J2 Slider
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"J2 (Shoulder): {joint2_ShoulderPitch:F1}°", GUILayout.Width(140));
+        joint2_ShoulderPitch = GUILayout.HorizontalSlider(joint2_ShoulderPitch, -30f, 85f);
+        GUILayout.EndHorizontal();
+
+        // J3 Slider
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"J3 (Elbow): {joint3_ElbowPitch:F1}°", GUILayout.Width(140));
+        joint3_ElbowPitch = GUILayout.HorizontalSlider(joint3_ElbowPitch, -135f, 0f);
+        GUILayout.EndHorizontal();
+
+        // J4 Slider
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"J4 (Wrist Pitch): {joint4_WristPitch:F1}°", GUILayout.Width(140));
+        joint4_WristPitch = GUILayout.HorizontalSlider(joint4_WristPitch, -80f, 80f);
+        GUILayout.EndHorizontal();
+
+        // J5 Slider
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"J5 (Wrist Roll): {joint5_WristRoll:F1}°", GUILayout.Width(140));
+        joint5_WristRoll = GUILayout.HorizontalSlider(joint5_WristRoll, -120f, 120f);
+        GUILayout.EndHorizontal();
+
+        // Gripper Slider
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"Gripper: {(gripperOpen * 100f):F0}%", GUILayout.Width(140));
+        gripperOpen = GUILayout.HorizontalSlider(gripperOpen, 0f, 1f);
+        GUILayout.EndHorizontal();
+
+        GUILayout.Space(6);
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Ready Pose")) SetReadyPosition();
+        if (GUILayout.Button("Straight")) SetStraightPosition();
+        if (GUILayout.Button("Grip Cls")) gripperOpen = 0.0f;
+        if (GUILayout.Button("Grip Opn")) gripperOpen = 1.0f;
+        GUILayout.EndHorizontal();
+
+        GUILayout.Space(6);
+        GUILayout.Label("<size=10><b>Keys:</b> Q/A=J1 | W/S=J2 | E/D=J3 | R/F=J4 | T/G=J5\nY/H=Grip | Z=Reset | Press 'U' to toggle UI</size>");
+
+        GUILayout.EndArea();
     }
 
     private void HandleKeyboardInput()
