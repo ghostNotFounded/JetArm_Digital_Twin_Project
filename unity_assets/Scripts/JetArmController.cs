@@ -55,10 +55,31 @@ public class JetArmController : MonoBehaviour
     public bool showOnScreenUI = true;
     public KeyCode toggleUIKey = KeyCode.U;
 
+    [Header("Tabletop Collision Protection & Safety Guard")]
+    [Tooltip("Automatically monitor arm and end-effector distance to tabletop. If any part breaches the safe clearance, reset to Home Pose.")]
+    public bool enableTableCollisionProtection = true;
+
+    [Tooltip("Minimum allowable clearance (meters) above the tabletop plane in robot base coordinates")]
+    public float tableClearanceThreshold = 0.010f; // 10 mm clearance
+
+    [Tooltip("Reference transform for the robot base mounting plane (Y=0 is tabletop)")]
+    public Transform robotBase;
+
+    [Tooltip("End effector / gripper tip transform")]
+    public Transform endEffector;
+
+    [Tooltip("Collider representing the tabletop")]
+    public Collider tableCollider;
+
     [Header("Keyboard Teleop Settings")]
     public bool enableKeyboardControl = true;
     public float manualSpeed = 45f; // deg/sec
     public float gripperSpeed = 1.5f; // per sec
+
+    private bool tableCollisionTriggered = false;
+    private float tableAlertTimer = 0f;
+    private int tableCollisionCount = 0;
+    private string lastCollisionPart = "";
 
     private ArticulationBody joint1Body;
     private ArticulationBody joint2Body;
@@ -77,6 +98,7 @@ public class JetArmController : MonoBehaviour
     private void Awake()
     {
         InitializeJoints();
+        InitializeTabletopReferences();
         ApplyStabilitySettings();
         ApplyCollisionFiltering();
     }
@@ -84,6 +106,7 @@ public class JetArmController : MonoBehaviour
     private void Start()
     {
         InitializeJoints();
+        InitializeTabletopReferences();
         ApplyStabilitySettings();
         ApplyCollisionFiltering();
         SetReadyPosition();
@@ -229,6 +252,7 @@ public class JetArmController : MonoBehaviour
             HandleKeyboardInput();
         }
         UpdateJointTargets();
+        CheckTabletopProximity();
     }
 
     private void FixedUpdate()
@@ -237,6 +261,7 @@ public class JetArmController : MonoBehaviour
         {
             UpdateJointTargets();
         }
+        CheckTabletopProximity();
     }
 
     private void OnGUI()
@@ -246,10 +271,26 @@ public class JetArmController : MonoBehaviour
             showOnScreenUI = !showOnScreenUI;
         }
 
+        // Prominent Alert Banner on Tabletop Collision
+        if (tableAlertTimer > 0f)
+        {
+            tableAlertTimer -= Time.deltaTime;
+            float boxW = 520;
+            float boxH = 52;
+            Rect alertRect = new Rect((Screen.width - boxW) / 2, 20, boxW, boxH);
+            GUI.color = new Color(0.9f, 0.15f, 0.15f, 0.95f);
+            GUI.Box(alertRect, "");
+            GUI.color = Color.white;
+            GUI.Label(new Rect(alertRect.x + 12, alertRect.y + 5, boxW - 24, 22), 
+                $"<size=13><b>⚠ TABLETOP HIT PREVENTED ({lastCollisionPart})!</b></size>");
+            GUI.Label(new Rect(alertRect.x + 12, alertRect.y + 27, boxW - 24, 20), 
+                $"<size=11>Motion breached table surface. Arm safely reset to Home Pose ({tableCollisionCount} prevented).</size>");
+        }
+
         if (!showOnScreenUI) return;
 
         float panelWidth = 340;
-        float panelHeight = 350;
+        float panelHeight = 370;
         float margin = 16;
         Rect panelRect = new Rect(Screen.width - panelWidth - margin, margin, panelWidth, panelHeight);
 
@@ -257,6 +298,7 @@ public class JetArmController : MonoBehaviour
         GUILayout.BeginArea(new Rect(panelRect.x + 12, panelRect.y + 26, panelWidth - 24, panelHeight - 32));
 
         GUILayout.Label($"<b>Mode:</b> {(enableKeyboardControl ? "<color=#4cd137>Interactive Teleop (Active)</color>" : "<color=#fbc531>RL Inference</color>")}");
+        GUILayout.Label($"<b>Table Guard:</b> {(tableAlertTimer > 0f ? "<color=red><b>HIT - RESET TO HOME</b></color>" : "<color=#4cd137>Active (Auto-Reset)</color>")}");
 
         // J1 Slider
         GUILayout.BeginHorizontal();
@@ -382,6 +424,115 @@ public class JetArmController : MonoBehaviour
             drive.damping = jointDamping;
             drive.forceLimit = jointForceLimit;
             body.xDrive = drive;
+        }
+    }
+
+    public void InitializeTabletopReferences()
+    {
+        if (robotBase == null)
+        {
+            var allTrans = GetComponentsInChildren<Transform>(true);
+            foreach (var t in allTrans)
+            {
+                if (t.name == "base_link" || t.name == "robot_base" || t.name == "base")
+                {
+                    robotBase = t;
+                    break;
+                }
+            }
+            if (robotBase == null) robotBase = transform;
+        }
+
+        if (endEffector == null)
+        {
+            var allTrans = GetComponentsInChildren<Transform>(true);
+            foreach (var t in allTrans)
+            {
+                if (t.name == "EndEffector" || t.name == "endEffector" || t.name == "ee_link")
+                {
+                    endEffector = t;
+                    break;
+                }
+            }
+        }
+
+        if (tableCollider == null)
+        {
+            var tableObj = GameObject.FindWithTag("Table");
+            if (tableObj != null)
+            {
+                tableCollider = tableObj.GetComponent<Collider>();
+            }
+        }
+    }
+
+    public void CheckTabletopProximity()
+    {
+        if (!enableTableCollisionProtection) return;
+        if (robotBase == null) InitializeTabletopReferences();
+
+        float minY = float.MaxValue;
+        Transform lowestPart = null;
+
+        Transform[] extremityPoints = {
+            endEffector,
+            gripperROutBody != null ? gripperROutBody.transform : null,
+            gripperLOutBody != null ? gripperLOutBody.transform : null,
+            gripperRInBody != null ? gripperRInBody.transform : null,
+            gripperLInBody != null ? gripperLInBody.transform : null,
+            gripperRBody != null ? gripperRBody.transform : null,
+            gripperLBody != null ? gripperLBody.transform : null,
+            joint5Body != null ? joint5Body.transform : null,
+            joint4Body != null ? joint4Body.transform : null,
+            joint3Body != null ? joint3Body.transform : null
+        };
+
+        foreach (var pt in extremityPoints)
+        {
+            if (pt == null) continue;
+            float localY = (robotBase != null) 
+                ? robotBase.InverseTransformPoint(pt.position).y 
+                : pt.position.y;
+
+            if (localY < minY)
+            {
+                minY = localY;
+                lowestPart = pt;
+            }
+        }
+
+        if (minY < tableClearanceThreshold)
+        {
+            OnTableCollisionDetected(minY, lowestPart != null ? lowestPart.name : "Arm Link");
+        }
+    }
+
+    public void OnTableCollisionDetected(float localY, string partName)
+    {
+        tableCollisionCount++;
+        tableCollisionTriggered = true;
+        tableAlertTimer = 3.0f;
+        lastCollisionPart = partName;
+
+        Debug.LogWarning($"<color=red>[JetArm Table Guard]</color> Tabletop proximity breach detected by <b>{partName}</b> at local Y = {localY * 1000f:F1} mm (Safety threshold: {tableClearanceThreshold * 1000f:F1} mm). Command aborted: resetting arm back to Home Pose!");
+
+        // Automatically reset arm back to safe Home (Ready) Pose
+        SetReadyPosition();
+    }
+
+    private void OnCollisionEnter(Collision collision)
+    {
+        if (enableTableCollisionProtection && (collision.gameObject.CompareTag("Table") || collision.gameObject.name.ToLower().Contains("table")))
+        {
+            OnTableCollisionDetected(0f, collision.collider.name);
+        }
+    }
+
+    private void OnTriggerEnter(Collider other)
+    {
+        if (enableTableCollisionProtection && (other.CompareTag("Table") || other.name.ToLower().Contains("table")))
+        {
+            OnTableCollisionDetected(0f, other.name);
         }
     }
 }

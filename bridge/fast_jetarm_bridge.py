@@ -12,6 +12,7 @@ Eliminates all blocking sleeps, discovery delays, and subprocess calls:
 import sys
 import time
 import json
+import math
 import socket
 import struct
 import threading
@@ -26,6 +27,16 @@ SERVO_SAFETY_CONFIG = {
     5: {"name": "Wrist Roll (J5)",    "center": 500, "min": 100, "max": 900, "invert": False},
     10: {"name": "Gripper",           "center": 500, "min": 180, "max": 750, "invert": False},
 }
+
+# Standard Safe Home / Ready Pose Pulses (corresponds to {0°, 35°, -55°, -35°, 0°})
+HOME_POSE_PULSES = [(1, 500), (2, 646), (3, 271), (4, 354), (5, 500), (10, 500)]
+
+# Tabletop Forward Kinematics Safety Bounds (Meters)
+L1_BASE_HEIGHT = 0.125
+L2_SHOULDER = 0.115
+L3_ELBOW = 0.095
+L4_WRIST_TIP = 0.120
+MIN_TABLE_CLEARANCE = 0.012  # 12 mm minimum safety clearance above tabletop plane
 
 TOPIC_NAME = "/ros_robot_controller/bus_servo/set_position"
 MAX_SAFE_VELOCITY = 150.0  # degrees / second
@@ -112,8 +123,40 @@ class FastJetArmBridge:
         time_needed = max_delta_deg / MAX_SAFE_VELOCITY
         return max(MIN_DURATION, time_needed)
 
+    def check_tabletop_safety(self, servo_positions: List[Tuple[int, int]]) -> Tuple[bool, float]:
+        """
+        Calculates planar arm forward kinematics to ensure the end-effector
+        and all links maintain safety clearance above the tabletop (Z >= MIN_TABLE_CLEARANCE).
+        Returns (is_safe, min_clearance_z).
+        """
+        p2 = next((p for s, p in servo_positions if s == 2), self.shadow_state.get(2, 646))
+        p3 = next((p for s, p in servo_positions if s == 3), self.shadow_state.get(3, 271))
+        p4 = next((p for s, p in servo_positions if s == 4), self.shadow_state.get(4, 354))
+
+        deg2 = (p2 - 500) / PULSES_PER_DEGREE
+        deg3 = (p3 - 500) / PULSES_PER_DEGREE
+        deg4 = (p4 - 500) / PULSES_PER_DEGREE
+
+        rad2 = math.radians(deg2)
+        rad3 = math.radians(deg3)
+        rad4 = math.radians(deg4)
+
+        z_elbow = L1_BASE_HEIGHT + L2_SHOULDER * math.cos(rad2)
+        z_wrist = z_elbow + L3_ELBOW * math.cos(rad2 + rad3)
+        z_tip = z_wrist + L4_WRIST_TIP * math.cos(rad2 + rad3 + rad4)
+
+        min_z = min(z_elbow, z_wrist, z_tip)
+        is_safe = min_z >= MIN_TABLE_CLEARANCE
+        return is_safe, min_z
+
     def dispatch_positions(self, servo_positions: List[Tuple[int, int]], duration: float):
-        """Immediately transmits position command to ROS 2 without blocking sleeps."""
+        """Immediately transmits position command to ROS 2 with tabletop guard verification."""
+        is_safe, min_z = self.check_tabletop_safety(servo_positions)
+        if not is_safe:
+            print(f"[\033[91mTABLETOP SAFETY GUARD\033[0m] Commanded target breaches table boundary (Z = {min_z*1000.0:.1f}mm < {MIN_TABLE_CLEARANCE*1000.0:.1f}mm)! Motion blocked -> Resetting arm to Home Pose.")
+            servo_positions = HOME_POSE_PULSES
+            duration = max(0.35, duration)
+
         # 1. Update shadow state and clamp
         clamped_list = []
         for s_id, pos in servo_positions:
@@ -173,6 +216,12 @@ class FastJetArmBridge:
         # Fallback: JSON packet
         try:
             payload = json.loads(data.decode("utf-8"))
+
+            # Type 0: Explicit Home / Reset Command
+            if payload.get("type") in ["home", "reset"] or payload.get("command") in ["home", "reset"]:
+                self.dispatch_positions(HOME_POSE_PULSES, 0.40)
+                print(f"[\033[93mRESET TO HOME\033[0m] Arm safely returned to Home Pose via command.")
+                return
             
             # Type A: Explicit Delta Map
             if payload.get("type") == "delta":
