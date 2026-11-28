@@ -23,11 +23,22 @@ This repository provides a complete, end-to-end framework integrating:
 ```
 JetArm_Digital_Twin_Project/
 ├── README.md                          # Quickstart & Repository Overview
-├── docs/                              # LaTeX Source & Compiled Manuals
-│   ├── MASTER_PROJECT_MANUAL.tex      # Full Comprehensive Master Manual
-│   └── MASTER_PROJECT_MANUAL.pdf      # Compiled PDF Manual for lab extenders
+├── Assets/                            # Complete Unity 6 Digital Twin Project
+│   ├── Scenes/                        # Unity Production Scenes
+│   │   ├── SampleScene.unity          # Main Digital Twin & Telemetry Scene
+│   │   └── Testing.unity              # Single-arm calibration & test bench
+│   ├── TrainingArea.prefab            # JetArm 6-DOF Robot & Workspace Prefab
+│   ├── Scripts/                       # C# Controllers & Bridges
+│   │   ├── JetArmController.cs        # ArticulationBody Controller with On-Screen UI & Table Guard
+│   │   ├── JetArmDeltaBridge.cs       # 50Hz Sub-20ms Differential Delta UDP Bridge
+│   │   ├── ReachAgent.cs              # ML-Agents SAC Reinforcement Learning Agent
+│   │   └── TouchRelay.cs              # Table & fingertip contact collision relay
+│   ├── simulations/                   # Complete 3D Robot Meshes & URDF descriptions
+│   └── ScannedEnvironment/            # Blender-reconstructed 3D meshes & materials
+├── Packages/                          # Unity Package Manifest (ML-Agents, Input System, URDF)
+├── ProjectSettings/                   # Unity Project Physics, Tags ("Table"), & Layers
 ├── bridge/                            # Telemetry & ROS 2 Middleware
-│   ├── fast_jetarm_bridge.py          # Sub-20ms Differential Delta ROS 2 Bridge Daemon
+│   ├── fast_jetarm_bridge.py          # Sub-20ms Differential Delta ROS 2 Bridge Daemon with Table Guard
 │   ├── jetarm_servo_controller.py     # Safe Servo Controller with Hard Hardware Clamps
 │   └── camera_view.rviz               # Pre-configured Zero-Click RViz2 Layout
 ├── vision_pipeline/                   # 3D Depth Camera & Scan-to-Unity
@@ -37,15 +48,7 @@ JetArm_Digital_Twin_Project/
 │   ├── create_tabletop_scan.py        # Synthetic Orbbec Gemini workspace scan generator
 │   └── scans/                         # Physical & Synthetic .ply Point Clouds
 │       └── real_scan.ply              # Captured 174k-point physical scan from lab
-├── unity_assets/                      # Unity Scripts & Reconstructed Environments
-│   ├── Scripts/
-│   │   ├── JetArmDeltaBridge.cs       # 50Hz Deadband Delta UDP Transmitter for Unity
-│   │   ├── JetArmController.cs        # ArticulationBody Lockstep Motor Controller
-│   │   └── ReachAgent.cs              # ML-Agents SAC Reinforcement Learning Agent
-│   └── ScannedEnvironment/            # Production FBX & OBJ Assets
-│       ├── RealScan/                  # Reconstructed physical lab scan
-│       ├── Tabletop/                  # Reconstructed tabletop workspace
-│       └── Room/                      # Reconstructed environmental scan
+├── unity_assets/                      # Mirror of core assets, scenes & prefabs
 └── models/                            # Trained RL & Kinematic Models
     ├── JetArmReach-459994.onnx        # Trained SAC Reach Model (460k steps)
     ├── jetarm_6dof.urdf               # URDF Robot Description with ArticulationBody specs
