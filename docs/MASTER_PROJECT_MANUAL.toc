@@ -1,0 +1,13 @@
+\contentsline {section}{\numberline {1}System Architecture \& Philosophy}{1}{section.1}%
+\contentsline {section}{\numberline {2}Physical Hardware \& Embedded Layer}{2}{section.2}%
+\contentsline {subsection}{\numberline {2.1}NVIDIA Jetson Orin Nano Specifications}{2}{subsection.2.1}%
+\contentsline {subsection}{\numberline {2.2}Physical Servos \& Safe Operating Limits}{2}{subsection.2.2}%
+\contentsline {section}{\numberline {3}Vision Pipeline: 3D Point Cloud to Game Engine}{3}{section.3}%
+\contentsline {subsection}{\numberline {3.1}Sensor Characteristics (Orbbec Gemini SV1301S\_U3)}{3}{subsection.3.1}%
+\contentsline {subsection}{\numberline {3.2}Driver Launch Configuration (USB 2.0 Workaround)}{3}{subsection.3.2}%
+\contentsline {subsection}{\numberline {3.3}Acquisition \& Surface Reconstruction}{3}{subsection.3.3}%
+\contentsline {section}{\numberline {4}Real-Time Telemetry: The DeltaSync-6DOF Protocol}{4}{section.4}%
+\contentsline {subsection}{\numberline {4.1}The 3-Second Latency Bottleneck in Legacy Code}{4}{subsection.4.1}%
+\contentsline {subsection}{\numberline {4.2}The Sub-20ms Solution}{4}{subsection.4.2}%
+\contentsline {section}{\numberline {5}Developer Playbook \& Troubleshooting Matrix}{6}{section.5}%
+\contentsline {section}{\numberline {6}Master Command Reference}{6}{section.6}%

@@ -1,0 +1,31 @@
+behaviors:
+  JetArmReach:
+    trainer_type: sac
+    hyperparameters:
+      learning_rate: 0.0003
+      batch_size: 256
+      buffer_size: 200000
+      buffer_init_steps: 10000
+      tau: 0.005
+      steps_per_update: 8.0      # more gradient updates per sample than before (was 20)
+      init_entcoef: 0.005        # was 0.5 -> 0.01 -> 0.005: entropy bonus must stay small vs task reward
+      save_replay_buffer: false
+    network_settings:
+      normalize: true
+      hidden_units: 256
+      num_layers: 2
+    reward_signals:
+      extrinsic:
+        gamma: 0.99
+        strength: 1.0
+    max_steps: 2000000
+    time_horizon: 64
+    summary_freq: 5000
+    keep_checkpoints: 5
+    checkpoint_interval: 20000
+
+engine_settings:
+  time_scale: 20
+  target_frame_rate: -1
+  capture_frame_rate: 60
+  no_graphics: false
