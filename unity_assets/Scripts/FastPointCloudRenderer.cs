@@ -25,6 +25,8 @@ public class FastPointCloudRenderer : MonoBehaviour
     public bool renderPointCloud = true;
     [Range(0.002f, 0.05f)] public float pointDisplaySize = 0.008f;
     public Color defaultTint = Color.white;
+    [Tooltip("Optional override; defaults to Resources/PointCloud.shader")]
+    public Shader pointShader;
 
     [Header("Coordinate Calibration & Transform")]
     [Tooltip("Offset relative to this GameObject. Points are in base_link, so parent this object to the robot's base_link with an identity transform.")]
@@ -68,6 +70,10 @@ public class FastPointCloudRenderer : MonoBehaviour
     private MeshFilter meshFilter;
     private MeshRenderer meshRenderer;
     private Material pointMaterial;
+    private Vector3[] quadVertices = new Vector3[0];
+    private Color32[] quadColors = new Color32[0];
+    private Vector2[] quadCorners = new Vector2[0];
+    private int[] quadIndices = new int[0];
 
     private int frameCounter = 0;
     private float fpsTimer = 0f;
@@ -93,18 +99,23 @@ public class FastPointCloudRenderer : MonoBehaviour
     private void OnDestroy()
     {
         StopUdpReceiver();
+        if (pointMaterial != null) Destroy(pointMaterial);
+        if (pointMesh != null) Destroy(pointMesh);
     }
 
     private void InitializePointMaterial()
     {
-        // Try creating or loading a vertex-color point shader
-        Shader pointShader = Shader.Find("Particles/Standard Unlit") ?? 
-                             Shader.Find("Universal Render Pipeline/Particles/Unlit") ??
-                             Shader.Find("Unlit/Color");
+        // Lives in a Resources folder, so builds always include it
+        if (pointShader == null) pointShader = Resources.Load<Shader>("PointCloud");
+        if (pointShader == null)
+        {
+            Debug.LogError("[FastScan] PointCloud.shader is missing from Assets/Resources; the scan cannot be drawn.");
+            return;
+        }
 
         pointMaterial = new Material(pointShader);
         pointMaterial.name = "FastScan_Point_Material";
-        meshRenderer.material = pointMaterial;
+        meshRenderer.sharedMaterial = pointMaterial;
     }
 
     private void StartUdpReceiver()
@@ -269,6 +280,12 @@ public class FastPointCloudRenderer : MonoBehaviour
             fpsTimer = 0f;
         }
 
+        if (pointMaterial != null)
+        {
+            pointMaterial.SetFloat("_PointSize", pointDisplaySize);
+            pointMaterial.SetColor("_Tint", defaultTint);
+        }
+
         if (!renderPointCloud)
         {
             if (pointMesh.vertexCount > 0) pointMesh.Clear();
@@ -295,14 +312,41 @@ public class FastPointCloudRenderer : MonoBehaviour
             points[i] = (rot * points[i]) * scaleFactor + scanOffset;
         }
 
-        int[] indices = new int[totalPointsRendered];
-        for (int i = 0; i < totalPointsRendered; i++) indices[i] = i;
+        // Four vertices per point, expanded to a camera-facing square by the shader
+        int vertexCount = totalPointsRendered * 4;
+        EnsureQuadCapacity(totalPointsRendered);
+        for (int i = 0; i < totalPointsRendered; i++)
+        {
+            int v = i * 4;
+            quadVertices[v] = quadVertices[v + 1] = quadVertices[v + 2] = quadVertices[v + 3] = points[i];
+            quadColors[v] = quadColors[v + 1] = quadColors[v + 2] = quadColors[v + 3] = colors[i];
+        }
 
         pointMesh.Clear();
-        pointMesh.SetVertices(points);
-        pointMesh.SetColors(colors);
-        pointMesh.SetIndices(indices, MeshTopology.Points, 0);
+        pointMesh.SetVertices(quadVertices, 0, vertexCount);
+        pointMesh.SetColors(quadColors, 0, vertexCount);
+        pointMesh.SetUVs(0, quadCorners, 0, vertexCount);
+        pointMesh.SetIndices(quadIndices, 0, vertexCount, MeshTopology.Quads, 0, false);
         pointMesh.RecalculateBounds();
+    }
+
+    private void EnsureQuadCapacity(int pointCount)
+    {
+        if (quadVertices.Length >= pointCount * 4) return;
+
+        int capacity = Mathf.NextPowerOfTwo(pointCount) * 4;
+        quadVertices = new Vector3[capacity];
+        quadColors = new Color32[capacity];
+        quadCorners = new Vector2[capacity];
+        quadIndices = new int[capacity];
+        for (int v = 0; v < capacity; v += 4)
+        {
+            quadCorners[v] = new Vector2(-1f, -1f);
+            quadCorners[v + 1] = new Vector2(-1f, 1f);
+            quadCorners[v + 2] = new Vector2(1f, 1f);
+            quadCorners[v + 3] = new Vector2(1f, -1f);
+            for (int k = 0; k < 4; k++) quadIndices[v + k] = v + k;
+        }
     }
 
     private void OnGUI()
