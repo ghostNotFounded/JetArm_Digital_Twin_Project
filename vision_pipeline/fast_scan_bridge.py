@@ -6,8 +6,9 @@ Replaces slow 5-second disk/Blender export pipelines with a real-time,
 sub-50ms (30-50 Hz) in-memory point cloud streamer directly into Unity.
 
 Features:
-1. Vectorized NumPy PointCloud2 buffer extraction (< 3ms for 170k points).
-2. Spatial Bounding Box & In-Memory Voxel Decimation (< 8ms).
+1. Vectorized NumPy PointCloud2 buffer extraction.
+2. TF transform of every source into one fixed frame (base_link, ROS axes:
+   X forward, Y left, Z up), then bounding box filter & voxel decimation.
 3. Dual-Source ROS 2 listener:
    - Gazebo Ignition: /depth_cam/points
    - Physical Orbbec Gemini: /camera/depth/points
@@ -30,6 +31,26 @@ DEFAULT_PORT = 9091
 MAX_POINTS_PER_CHUNK = 150  # 150 * 9 bytes = 1350 bytes < standard MTU 1472
 SCALE_MM = 10000.0          # 0.1mm integer precision
 
+MIN_RANGE, MAX_RANGE = 0.15, 1.8   # Usable sensor range (m)
+WORKSPACE_MIN = np.array([-1.8, -1.8, -0.5], dtype=np.float32)  # Target-frame box (m)
+WORKSPACE_MAX = np.array([1.8, 1.8, 1.8], dtype=np.float32)
+TF_WAIT_S = 0.03            # Longest wait for the transform at a cloud's own stamp
+WARN_INTERVAL_S = 2.0
+
+# Rotation from each camera axis convention to ROS body axes, for --no-tf
+CAMERA_AXES = {
+    "optical": np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], dtype=np.float32),
+    "flu": np.eye(3, dtype=np.float32),
+}
+
+
+def quaternion_to_matrix(x: float, y: float, z: float, w: float) -> np.ndarray:
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float32)
+
 
 class FastScanBridge:
     def __init__(self, 
@@ -37,12 +58,20 @@ class FastScanBridge:
                  port: int = DEFAULT_PORT,
                  voxel_size: float = 0.012,   # 12mm voxel grid
                  rate_hz: float = 30.0,
-                 topic: str = "/camera/depth/points"):
+                 topic: str = "/camera/depth/points",
+                 target_frame: str = "base_link",
+                 use_tf: bool = True,
+                 camera_axes: str = "optical"):
         self.target_ip = target_ip
         self.port = port
         self.voxel_size = voxel_size
         self.rate_hz = rate_hz
         self.topic = topic
+        self.target_frame = target_frame
+        self.use_tf = use_tf
+        self.camera_axes = camera_axes
+        self.tf_buffer = None
+        self.last_warning = {}
 
         # Non-blocking UDP Socket
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -64,12 +93,23 @@ class FastScanBridge:
             import rclpy
             from rclpy.node import Node
             from sensor_msgs.msg import PointCloud2
+            from rclpy.executors import SingleThreadedExecutor
             from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
             if not rclpy.ok():
                 rclpy.init()
 
             self.node = Node("fast_scan_bridge")
+            if self.use_tf:
+                from tf2_ros import Buffer, TransformListener
+                # Own node and thread, so a callback waiting for TF cannot block TF itself
+                self.tf_node = Node("fast_scan_bridge_tf")
+                self.tf_buffer = Buffer()
+                self.tf_listener = TransformListener(self.tf_buffer, self.tf_node)
+                self.tf_executor = SingleThreadedExecutor()
+                self.tf_executor.add_node(self.tf_node)
+                threading.Thread(target=self.tf_executor.spin, daemon=True).start()
+
             qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 
             # Subscribe to target topic
@@ -86,6 +126,39 @@ class FastScanBridge:
         except Exception as ex:
             print(f"[\033[93mINFO\033[0m] Native ROS 2 not active ({ex}). Running in standalone/playback streaming mode.")
             self.has_ros2 = False
+
+    def _warn(self, key: str, text: str):
+        """Prints a warning, at most once per WARN_INTERVAL_S for each key."""
+        now = time.monotonic()
+        if now - self.last_warning.get(key, -WARN_INTERVAL_S) >= WARN_INTERVAL_S:
+            self.last_warning[key] = now
+            print(f"[\033[93mWARN\033[0m] {text}")
+
+    def _lookup_transform(self, header) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Rotation and translation taking header.frame_id into the target frame."""
+        if not self.use_tf:
+            return CAMERA_AXES[self.camera_axes], np.zeros(3, dtype=np.float32)
+
+        from rclpy.duration import Duration
+        from rclpy.time import Time
+        from tf2_ros import TransformException
+
+        source = header.frame_id
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.target_frame, source, Time.from_msg(header.stamp),
+                timeout=Duration(seconds=TF_WAIT_S))
+        except TransformException:
+            try:
+                tf = self.tf_buffer.lookup_transform(self.target_frame, source, Time())
+                self._warn("tf_stale", f"No TF at the stamp of '{source}' clouds; using the latest. "
+                                       "Points may lag while the arm moves.")
+            except TransformException as ex:
+                self._warn("tf_missing", f"Dropping clouds: no TF {self.target_frame} <- '{source}' ({ex}). "
+                                         "Start robot_state_publisher, or use --no-tf for a bare camera.")
+                return None
+        q, t = tf.transform.rotation, tf.transform.translation
+        return quaternion_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z], dtype=np.float32)
 
     def _ros_callback(self, msg):
         """High-speed vectorized PointCloud2 unpacker."""
@@ -119,31 +192,37 @@ class FastScanBridge:
             y = np.frombuffer(raw_arr[:, offset_y:offset_y+4].tobytes(), dtype=np.float32)
             z = np.frombuffer(raw_arr[:, offset_z:offset_z+4].tobytes(), dtype=np.float32)
 
-            # Valid finite points filter & workspace boundary filter
-            valid_mask = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
-            valid_mask &= (z > 0.15) & (z < 1.8) & (np.abs(x) < 0.9) & (np.abs(y) < 0.9)
-            
-            x_valid = x[valid_mask]
-            y_valid = y[valid_mask]
-            z_valid = z[valid_mask]
+            transform = self._lookup_transform(msg.header)
+            if transform is None:
+                return
+            rotation, translation = transform
 
-            if len(x_valid) == 0:
+            # Sensor range filter (NaN and inf compare false), independent of axis convention
+            with np.errstate(invalid='ignore', over='ignore'):
+                dist_sq = x * x + y * y + z * z
+                valid = np.flatnonzero((dist_sq > MIN_RANGE ** 2) & (dist_sq < MAX_RANGE ** 2))
+
+            # Into the target frame, then workspace boundary filter
+            pts = np.column_stack((x[valid], y[valid], z[valid])) @ rotation.T + translation
+            inside = np.all((pts > WORKSPACE_MIN) & (pts < WORKSPACE_MAX), axis=1)
+            pts, valid = pts[inside], valid[inside]
+
+            if len(pts) == 0:
                 return
 
             # Colors
             if offset_rgb != -1:
-                rgb_bytes = raw_arr[valid_mask, offset_rgb:offset_rgb+4]
+                rgb_bytes = raw_arr[valid, offset_rgb:offset_rgb+4]
                 r = rgb_bytes[:, 2]
                 g = rgb_bytes[:, 1]
                 b = rgb_bytes[:, 0]
             else:
                 # Height-based synthetic color map (electric cyan to amber)
-                norm_z = np.clip((z_valid - 0.2) / 0.8, 0.0, 1.0)
+                norm_z = np.clip(pts[:, 2] / 0.8, 0.0, 1.0)
                 r = (norm_z * 240).astype(np.uint8)
                 g = ((1.0 - np.abs(norm_z - 0.5) * 2.0) * 220).astype(np.uint8)
                 b = ((1.0 - norm_z) * 255).astype(np.uint8)
 
-            pts = np.column_stack((x_valid, y_valid, z_valid))
             cols = np.column_stack((r, g, b))
 
             # Voxel Grid Decimation in Memory (< 5ms)
@@ -207,6 +286,7 @@ class FastScanBridge:
         print("   Voxel resolution: {:.1f}mm | Sub-second latency: < 15ms".format(self.voxel_size * 1000.0))
         print("="*70 + "\n")
 
+        # Scene is in the target frame (Z up), like the transformed ROS clouds
         # Table dimensions
         tx, ty = np.meshgrid(np.linspace(-0.35, 0.35, 55), np.linspace(-0.25, 0.25, 40))
         tz = np.zeros_like(tx) + 0.0  # tabletop surface
@@ -275,10 +355,14 @@ if __name__ == "__main__":
     parser.add_argument("--voxel", type=float, default=0.012, help="Voxel downsampling size in meters (default: 0.012 = 12mm)")
     parser.add_argument("--rate", type=float, default=30.0, help="Publish rate in Hz (default: 30.0)")
     parser.add_argument("--mock", action="store_true", help="Run synthetic simulation stream directly")
+    parser.add_argument("--target-frame", default="base_link", help="TF frame clouds are transformed into (default: base_link)")
+    parser.add_argument("--no-tf", action="store_true", help="Skip TF and show the cloud relative to the camera (bare camera, no robot TF)")
+    parser.add_argument("--camera-axes", choices=sorted(CAMERA_AXES), default="optical", help="Cloud axis convention, only used with --no-tf (default: optical)")
     parser.add_argument("--require-ros", action="store_true", help="Exit instead of falling back to the synthetic stream when ROS 2 is unavailable")
     args = parser.parse_args()
 
-    bridge = FastScanBridge(target_ip=args.ip, port=args.port, voxel_size=args.voxel, rate_hz=args.rate, topic=args.topic)
+    bridge = FastScanBridge(target_ip=args.ip, port=args.port, voxel_size=args.voxel, rate_hz=args.rate, topic=args.topic,
+                            target_frame=args.target_frame, use_tf=not args.no_tf, camera_axes=args.camera_axes)
     
     if args.mock:
         bridge.run_mock_simulation_stream()

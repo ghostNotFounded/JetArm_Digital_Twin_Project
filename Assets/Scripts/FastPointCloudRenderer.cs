@@ -27,7 +27,7 @@ public class FastPointCloudRenderer : MonoBehaviour
     public Color defaultTint = Color.white;
 
     [Header("Coordinate Calibration & Transform")]
-    [Tooltip("Offset relative to robot base")]
+    [Tooltip("Offset relative to this GameObject. Points are in base_link, so parent this object to the robot's base_link with an identity transform.")]
     public Vector3 scanOffset = new Vector3(0f, 0f, 0f);
     public Vector3 scanEulerRotation = new Vector3(0f, 0f, 0f);
     public float scaleFactor = 1.0f;
@@ -192,10 +192,11 @@ public class FastPointCloudRenderer : MonoBehaviour
             byte b = packet[offset + 8];
             offset += 9;
 
-            // Map camera frame (Z forward, X right, Y down) to Unity (X right, Y up, Z forward)
-            float x = rawX * invScale;
-            float y = -rawY * invScale;
-            float z = rawZ * invScale;
+            // Points arrive in the robot base frame (ROS: X forward, Y left, Z up).
+            // Map to Unity (X right, Y up, Z forward).
+            float x = -rawY * invScale;
+            float y = rawZ * invScale;
+            float z = rawX * invScale;
 
             chunkPts[i] = new Vector3(x, y, z);
             chunkCols[i] = new Color32(r, g, b, 255);
