@@ -105,15 +105,21 @@ class FastScanBridge:
         """Initializes asynchronous ROS 2 subscriber thread."""
         try:
             import rclpy
+            from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
             from rclpy.node import Node
             from sensor_msgs.msg import PointCloud2
-            from rclpy.executors import SingleThreadedExecutor
             from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
             if not rclpy.ok():
                 rclpy.init()
 
             self.node = Node("fast_scan_bridge")
+            def spin(executor):
+                try:
+                    executor.spin()
+                except ExternalShutdownException:
+                    pass
+
             if self.use_tf:
                 from tf2_ros import Buffer, TransformListener
                 # Own node and thread, so a callback waiting for TF cannot block TF itself
@@ -122,7 +128,7 @@ class FastScanBridge:
                 self.tf_listener = TransformListener(self.tf_buffer, self.tf_node)
                 self.tf_executor = SingleThreadedExecutor()
                 self.tf_executor.add_node(self.tf_node)
-                threading.Thread(target=self.tf_executor.spin, daemon=True).start()
+                threading.Thread(target=spin, args=(self.tf_executor,), daemon=True).start()
 
             qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 
@@ -133,7 +139,9 @@ class FastScanBridge:
             if self.topic != GAZEBO_TOPIC:
                 self._subscribe(PointCloud2, GAZEBO_TOPIC, qos)
 
-            self.ros_thread = threading.Thread(target=rclpy.spin, args=(self.node,), daemon=True)
+            self.ros_executor = SingleThreadedExecutor()
+            self.ros_executor.add_node(self.node)
+            self.ros_thread = threading.Thread(target=spin, args=(self.ros_executor,), daemon=True)
             self.ros_thread.start()
             self.has_ros2 = True
             print(f"[\033[92mROS 2\033[0m] Subscribed to '{self.topic}' (fallback '{GAZEBO_TOPIC}')")
@@ -156,15 +164,18 @@ class FastScanBridge:
         if not self.use_tf:
             return CAMERA_AXES[self.camera_axes], np.zeros(3, dtype=np.float32)
 
-        from rclpy.duration import Duration
         from rclpy.time import Time
         from tf2_ros import TransformException
 
         source = header.frame_id
+        stamp = Time.from_msg(header.stamp)
+        # tf2's own timeout polls every 20 ms, which is most of a frame
+        deadline = time.monotonic() + TF_WAIT_S
+        while (not self.tf_buffer.can_transform(self.target_frame, source, stamp)
+               and time.monotonic() < deadline):
+            time.sleep(0.001)
         try:
-            tf = self.tf_buffer.lookup_transform(
-                self.target_frame, source, Time.from_msg(header.stamp),
-                timeout=Duration(seconds=TF_WAIT_S))
+            tf = self.tf_buffer.lookup_transform(self.target_frame, source, stamp)
         except TransformException:
             try:
                 tf = self.tf_buffer.lookup_transform(self.target_frame, source, Time())
@@ -243,9 +254,14 @@ class FastScanBridge:
                 valid = np.flatnonzero((dist_sq > MIN_RANGE ** 2) & (dist_sq < MAX_RANGE ** 2))
 
             # Into the target frame, then workspace boundary filter
-            pts = np.column_stack((x[valid], y[valid], z[valid])) @ rotation.T + translation
-            inside = np.all((pts > WORKSPACE_MIN) & (pts < WORKSPACE_MAX), axis=1)
-            pts, valid = pts[inside], valid[inside]
+            # (3, N) layout: each axis is contiguous, which is much faster than (N, 3)
+            xyz = rotation @ np.stack((x[valid], y[valid], z[valid])) + translation[:, None]
+            inside = np.ones(xyz.shape[1], dtype=bool)
+            for axis in range(3):
+                inside &= (xyz[axis] > WORKSPACE_MIN[axis]) & (xyz[axis] < WORKSPACE_MAX[axis])
+            if not inside.all():
+                xyz, valid = xyz[:, inside], valid[inside]
+            pts = xyz.T
 
             if len(pts) == 0:
                 return
@@ -281,12 +297,14 @@ class FastScanBridge:
         """Fast vectorized voxel grid downsampling using integer hashing."""
         if len(points) == 0:
             return points, colors
-        coords = np.floor(points / voxel_size).astype(np.int64)
-        coords -= coords.min(axis=0)
-        nx, ny, nz = (int(n) + 1 for n in coords.max(axis=0))
-        keys = (coords[:, 0] * ny + coords[:, 1]) * nz + coords[:, 2]
+        keys = np.zeros(len(points), dtype=np.int64)
+        cells = 1
+        for axis in range(3):
+            coords = np.floor(points[:, axis] / voxel_size).astype(np.int64)
+            low, size = int(coords.min()), int(np.ptp(coords)) + 1
+            keys = keys * size + (coords - low)
+            cells *= size
 
-        cells = nx * ny * nz
         if cells <= MAX_DENSE_CELLS:
             # Each point writes its index into its voxel's slot; the last writer wins.
             # Only written slots are read back, so the table needs no initialization.
@@ -426,10 +444,12 @@ if __name__ == "__main__":
         if bridge.has_ros2:
             print(f"Listening for ROS 2 PointCloud2 on '{args.topic}'. Press Ctrl+C to terminate.")
             try:
-                while True:
-                    time.sleep(0.5)
+                # rclpy's SIGTERM handler ends the spin thread without raising here
+                while bridge.ros_thread.is_alive():
+                    bridge.ros_thread.join(0.5)
             except KeyboardInterrupt:
-                print("Bridge terminated.")
+                pass
+            print("Bridge terminated.")
         elif args.require_ros:
             sys.exit("ROS 2 is not available and --require-ros was given.")
         else:
