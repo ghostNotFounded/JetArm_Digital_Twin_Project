@@ -38,16 +38,6 @@ def launch_setup(context):
     )
     nodes.append(bridge_node)
 
-    # 2. Static Optical Frame Transform Publisher
-    tf_node = Node(
-        package='tf2_ros',
-        executable='static_transform_publisher',
-        name='gazebo_depth_cam_tf',
-        arguments=['0.0', '0.0', '0.0', '0.0', '0.0', '0.0', 'base_link', 'depth_cam_link'],
-        output='screen'
-    )
-    nodes.append(tf_node)
-
     return nodes
 
 
