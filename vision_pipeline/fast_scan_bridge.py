@@ -36,6 +36,10 @@ WORKSPACE_MIN = np.array([-1.8, -1.8, -0.5], dtype=np.float32)  # Target-frame b
 WORKSPACE_MAX = np.array([1.8, 1.8, 1.8], dtype=np.float32)
 TF_WAIT_S = 0.03            # Longest wait for the transform at a cloud's own stamp
 WARN_INTERVAL_S = 2.0
+MAX_DENSE_CELLS = 1 << 25   # Largest voxel table (128 MB of int32) before sorting instead
+
+# One point on the wire: big-endian int16 x, y, z then uint8 r, g, b
+POINT_DTYPE = np.dtype([("xyz", ">i2", (3,)), ("rgb", "u1", (3,))])
 
 # Rotation from each camera axis convention to ROS body axes, for --no-tf
 CAMERA_AXES = {
@@ -174,7 +178,6 @@ class FastScanBridge:
             if num_points == 0:
                 return
 
-            raw_bytes = bytes(msg.data)
             # Find field offsets
             offset_x = 0
             offset_y = 4
@@ -187,10 +190,16 @@ class FastScanBridge:
                 elif f.name == 'rgb': offset_rgb = f.offset
 
             # Vectorized float32 extraction
-            raw_arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((num_points, point_step))
-            x = np.frombuffer(raw_arr[:, offset_x:offset_x+4].tobytes(), dtype=np.float32)
-            y = np.frombuffer(raw_arr[:, offset_y:offset_y+4].tobytes(), dtype=np.float32)
-            z = np.frombuffer(raw_arr[:, offset_z:offset_z+4].tobytes(), dtype=np.float32)
+            # strides honour row padding; nothing is copied until a field is ravelled
+            end = '>' if msg.is_bigendian else '<'
+            strides = (msg.row_step, point_step)
+
+            def field(offset, dtype):
+                return np.ndarray((msg.height, msg.width), dtype, msg.data, offset, strides).ravel()
+
+            x = field(offset_x, end + 'f4')
+            y = field(offset_y, end + 'f4')
+            z = field(offset_z, end + 'f4')
 
             transform = self._lookup_transform(msg.header)
             if transform is None:
@@ -212,10 +221,10 @@ class FastScanBridge:
 
             # Colors
             if offset_rgb != -1:
-                rgb_bytes = raw_arr[valid, offset_rgb:offset_rgb+4]
-                r = rgb_bytes[:, 2]
-                g = rgb_bytes[:, 1]
-                b = rgb_bytes[:, 0]
+                rgb = field(offset_rgb, end + 'u4')[valid]
+                r = (rgb >> 16) & 0xFF
+                g = (rgb >> 8) & 0xFF
+                b = rgb & 0xFF
             else:
                 # Height-based synthetic color map (electric cyan to amber)
                 norm_z = np.clip(pts[:, 2] / 0.8, 0.0, 1.0)
@@ -240,16 +249,34 @@ class FastScanBridge:
     @staticmethod
     def voxel_grid_filter(points: np.ndarray, colors: np.ndarray, voxel_size: float) -> Tuple[np.ndarray, np.ndarray]:
         """Fast vectorized voxel grid downsampling using integer hashing."""
-        voxel_coords = np.floor(points / voxel_size).astype(np.int32)
-        # Compute 1D voxel indices
-        _, unique_indices = np.unique(voxel_coords, axis=0, return_index=True)
-        return points[unique_indices], colors[unique_indices]
+        if len(points) == 0:
+            return points, colors
+        coords = np.floor(points / voxel_size).astype(np.int64)
+        coords -= coords.min(axis=0)
+        nx, ny, nz = (int(n) + 1 for n in coords.max(axis=0))
+        keys = (coords[:, 0] * ny + coords[:, 1]) * nz + coords[:, 2]
+
+        cells = nx * ny * nz
+        if cells <= MAX_DENSE_CELLS:
+            # Each point writes its index into its voxel's slot; the last writer wins.
+            # Only written slots are read back, so the table needs no initialization.
+            order = np.arange(len(points), dtype=np.int32)
+            slots = np.empty(cells, dtype=np.int32)
+            slots[keys] = order
+            kept = np.flatnonzero(slots[keys] == order)
+        else:
+            _, kept = np.unique(keys, return_index=True)
+        return points[kept], colors[kept]
 
     def stream_point_cloud(self, points: np.ndarray, colors: np.ndarray):
         """Packs points into MTU-safe binary UDP chunks and transmits to Unity."""
         total_pts = len(points)
         if total_pts == 0:
             return
+
+        wire = np.empty(total_pts, dtype=POINT_DTYPE)
+        wire["xyz"] = np.clip(np.rint(points * SCALE_MM), -32767, 32767)
+        wire["rgb"] = colors
 
         self.frame_id = (self.frame_id + 1) & 0xFFFF
         total_chunks = int(math.ceil(total_pts / MAX_POINTS_PER_CHUNK))
@@ -258,24 +285,12 @@ class FastScanBridge:
         for chunk_idx in range(total_chunks):
             start = chunk_idx * MAX_POINTS_PER_CHUNK
             end = min(start + MAX_POINTS_PER_CHUNK, total_pts)
-            chunk_pts = points[start:end]
-            chunk_cols = colors[start:end]
-            count = len(chunk_pts)
+            count = end - start
 
             # Chunk Header: [MAGIC(2B), FrameID(2B), ChunkIdx(1B), TotalChunks(1B), Count(2B)] = 8 bytes
             header = struct.pack(">2sHBBH", MAGIC_SYNC, self.frame_id, chunk_idx, total_chunks, count)
             
-            # Point data: 9 bytes per point [int16 x, int16 y, int16 z, uint8 r, uint8 g, uint8 b]
-            body_bytes = bytearray(count * 9)
-            offset = 0
-            for (px, py, pz), (cr, cg, cb) in zip(chunk_pts, chunk_cols):
-                ix = int(np.clip(px * SCALE_MM, -32767, 32767))
-                iy = int(np.clip(py * SCALE_MM, -32767, 32767))
-                iz = int(np.clip(pz * SCALE_MM, -32767, 32767))
-                struct.pack_into(">hhhBBB", body_bytes, offset, ix, iy, iz, int(cr), int(cg), int(cb))
-                offset += 9
-
-            packet = header + body_bytes
+            packet = header + wire[start:end].tobytes()
             self.sock.sendto(packet, (self.target_ip, self.port))
 
     def run_mock_simulation_stream(self):
