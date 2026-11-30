@@ -28,6 +28,9 @@ from typing import Optional, Tuple
 
 MAGIC_SYNC = b'\xBB\x5D'  # Sync header bytes (0x5C was the 8-bit chunk count protocol)
 DEFAULT_PORT = 9091
+GAZEBO_TOPIC = "/depth_cam/points"
+SOURCE_TIMEOUT_S = 1.0      # Silence after which another topic may take over
+RATE_TOLERANCE = 0.5        # Fraction of a period a frame may arrive early
 MAX_POINTS_PER_CHUNK = 150  # 10 + 150 * 9 bytes = 1360 bytes < standard MTU 1472
 DEFAULT_MAX_POINTS = 60000
 SCALE_MM = 10000.0          # 0.1mm integer precision
@@ -86,7 +89,9 @@ class FastScanBridge:
 
         self.frame_id = 0
         self.running = True
-        self.last_send_time = 0.0
+        self.next_due = 0.0
+        self.active_topic = None
+        self.active_seen = 0.0
         self.min_interval = 1.0 / rate_hz
 
         # ROS 2 state
@@ -120,19 +125,22 @@ class FastScanBridge:
             qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 
             # Subscribe to target topic
-            self.node.create_subscription(PointCloud2, self.topic, self._ros_callback, qos)
+            self._subscribe(PointCloud2, self.topic, qos)
             
-            # Also listen to Gazebo ignition default point topic as fallback
-            if self.topic != "/depth_cam/points":
-                self.node.create_subscription(PointCloud2, "/depth_cam/points", self._ros_callback, qos)
+            # Also listen to the Gazebo depth camera as fallback
+            if self.topic != GAZEBO_TOPIC:
+                self._subscribe(PointCloud2, GAZEBO_TOPIC, qos)
 
             self.ros_thread = threading.Thread(target=rclpy.spin, args=(self.node,), daemon=True)
             self.ros_thread.start()
             self.has_ros2 = True
-            print(f"[\033[92mROS 2\033[0m] Subscribed to '{self.topic}' and '/depth_cam/points'")
+            print(f"[\033[92mROS 2\033[0m] Subscribed to '{self.topic}' (fallback '{GAZEBO_TOPIC}')")
         except Exception as ex:
             print(f"[\033[93mINFO\033[0m] Native ROS 2 not active ({ex}). Running in standalone/playback streaming mode.")
             self.has_ros2 = False
+
+    def _subscribe(self, msg_type, topic: str, qos):
+        self.node.create_subscription(msg_type, topic, lambda msg: self._ros_callback(msg, topic), qos)
 
     def _warn(self, key: str, text: str):
         """Prints a warning, at most once per WARN_INTERVAL_S for each key."""
@@ -167,12 +175,30 @@ class FastScanBridge:
         q, t = tf.transform.rotation, tf.transform.translation
         return quaternion_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z], dtype=np.float32)
 
-    def _ros_callback(self, msg):
+    def _accept_source(self, topic: str, now: float) -> bool:
+        """Streams one topic at a time; another may take over once it goes silent."""
+        if topic != self.active_topic:
+            if self.active_topic is not None and now - self.active_seen < SOURCE_TIMEOUT_S:
+                return False
+            print(f"[\033[92mROS 2\033[0m] Streaming from '{topic}'")
+            self.active_topic = topic
+        self.active_seen = now
+        return True
+
+    def _frame_due(self, now: float) -> bool:
+        """Rate limit against a running deadline, so arrival jitter does not drop frames."""
+        if now < self.next_due - RATE_TOLERANCE * self.min_interval:
+            return False
+        # Advance by one period to keep the average rate; restart after a gap
+        self.next_due = max(self.next_due, now - self.min_interval) + self.min_interval
+        return True
+
+    def _ros_callback(self, msg, topic):
         """High-speed vectorized PointCloud2 unpacker."""
         t_start = time.perf_counter()
-        now = time.time()
-        if now - self.last_send_time < self.min_interval:
-            return  # Rate limiting to configured FPS
+        now = time.monotonic()
+        if not self._accept_source(topic, now) or not self._frame_due(now):
+            return
 
         # Fast byte buffer extraction using numpy structured array
         try:
@@ -242,7 +268,6 @@ class FastScanBridge:
 
             # Transmit to Unity
             sent = self.stream_point_cloud(pts_decimated, cols_decimated)
-            self.last_send_time = now
             dt_ms = (time.perf_counter() - t_start) * 1000.0
             print(f"[\033[92mFAST SCAN\033[0m] Frame {self.frame_id}: {sent} points streamed | Processing: {dt_ms:.2f}ms")
 
