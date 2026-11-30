@@ -265,7 +265,7 @@ public class FastPointCloudRenderer : MonoBehaviour
             }
         }
 
-        // Keep only latest frame in queue for lowest latency
+        // Update() draws only the newest; bound the queue in case it is not running
         while (completedFrames.Count > 1) completedFrames.TryDequeue(out _);
         completedFrames.Enqueue(new Tuple<Vector3[], Color32[]>(allPts, allCols));
     }
@@ -286,6 +286,10 @@ public class FastPointCloudRenderer : MonoBehaviour
             pointMaterial.SetColor("_Tint", defaultTint);
         }
 
+        // Drain the queue so only the newest scan is drawn, and none is left over while hidden
+        Tuple<Vector3[], Color32[]> latest = null;
+        while (completedFrames.TryDequeue(out var frameData)) latest = frameData;
+
         if (!renderPointCloud)
         {
             if (pointMesh.vertexCount > 0) pointMesh.Clear();
@@ -293,9 +297,9 @@ public class FastPointCloudRenderer : MonoBehaviour
         }
 
         // Apply any newly completed scan frame
-        if (completedFrames.TryDequeue(out var frameData))
+        if (latest != null)
         {
-            ApplyPointCloudMesh(frameData.Item1, frameData.Item2);
+            ApplyPointCloudMesh(latest.Item1, latest.Item2);
             frameCounter++;
         }
     }
