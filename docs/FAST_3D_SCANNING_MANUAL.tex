@@ -194,9 +194,10 @@ python3 vision_pipeline/fast_scan_bridge.py --mock --rate 30
 \subsection{2. Launching Gazebo Depth Camera Bridge}
 With the simulation running (\texttt{worlds.launch.py}), bridge its depth camera into ROS 2 Humble and start the Unity streamer:
 \begin{lstlisting}[language=bash]
-ros2 launch robot_gazebo fast_gazebo_scan.launch.py unity_ip:=127.0.0.1
+cd Assets/simulations/robot_gazebo/launch
+ros2 launch ./fast_gazebo_scan.launch.py unity_ip:=127.0.0.1
 \end{lstlisting}
-If only the \texttt{robot\_gazebo} package was copied into the workspace, also give the script's location:
+Run from the repository like this, the launch file finds the bridge by itself. From an installed workspace, also give the script's location:
 \begin{lstlisting}[language=bash]
 ros2 launch robot_gazebo fast_gazebo_scan.launch.py \
   bridge_script:=/path/to/vision_pipeline/fast_scan_bridge.py

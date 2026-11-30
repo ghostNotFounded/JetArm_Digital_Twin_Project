@@ -10,9 +10,8 @@ which starts Gazebo, robot_state_publisher and the image/camera_info bridge.
 import os
 import sys
 
-from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 from launch import LaunchDescription, LaunchService
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -20,14 +19,10 @@ POINTS_TOPIC = '/depth_cam/points'
 
 
 def find_bridge_script():
-    """Locate fast_scan_bridge.py in the install space or the checkout, '' if absent."""
-    try:
-        installed = os.path.join(get_package_prefix('robot_gazebo'), 'lib', 'robot_gazebo', 'fast_scan_bridge.py')
-        if os.path.isfile(installed):
-            return installed
-    except PackageNotFoundError:
-        pass
+    """Locate fast_scan_bridge.py in the checkout this file is (linked) in, '' if absent.
 
+    realpath() follows the links of a --symlink-install workspace back to the checkout.
+    """
     relative = os.path.join('vision_pipeline', 'fast_scan_bridge.py')
     directory = os.path.dirname(os.path.realpath(__file__))
     while True:
@@ -63,6 +58,7 @@ def launch_setup(context):
                 "fast_scan_bridge.py not found (looked for '%s'). Pass "
                 "bridge_script:=/path/to/vision_pipeline/fast_scan_bridge.py "
                 "or stream_unity:=false." % bridge_script)
+        nodes.append(LogInfo(msg='Streaming to Unity with ' + os.path.realpath(bridge_script)))
         nodes.append(ExecuteProcess(
             cmd=[sys.executable, '-u', bridge_script,
                  '--ip', unity_ip, '--topic', POINTS_TOPIC, '--require-ros'],
