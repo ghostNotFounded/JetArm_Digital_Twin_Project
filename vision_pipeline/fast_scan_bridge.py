@@ -34,7 +34,9 @@ GAZEBO_TOPIC = "/depth_cam/points"
 SOURCE_TIMEOUT_S = 1.0      # Time without a usable frame before the fallback may stream
 RATE_TOLERANCE = 0.5        # Fraction of a period a frame may arrive early
 MAX_POINTS_PER_CHUNK = 150  # 10 + 150 * 9 bytes = 1360 bytes < standard MTU 1472
-DEFAULT_MAX_POINTS = 60000
+DEFAULT_MAX_POINTS = 24000  # 160 datagrams: one frame fits Linux's default 212992-byte rmem_max
+BURST_PACKETS = 64          # Datagrams sent back to back before yielding to the receiver
+BURST_PAUSE_S = 0.001
 SCALE_MM = 10000.0          # 0.1mm integer precision
 
 MIN_RANGE, MAX_RANGE = 0.15, 1.8   # Usable sensor range (m)
@@ -389,6 +391,8 @@ class FastScanBridge:
             
             packet = header + wire[start:end].tobytes()
             self.sock.sendto(packet, (self.target_ip, self.port))
+            if chunk_idx % BURST_PACKETS == BURST_PACKETS - 1 and chunk_idx + 1 < total_chunks:
+                time.sleep(BURST_PAUSE_S)
         return total_pts
 
     def run_mock_simulation_stream(self):
@@ -468,7 +472,7 @@ if __name__ == "__main__":
     parser.add_argument("--voxel", type=float, default=0.012, help="Voxel downsampling size in meters (default: 0.012 = 12mm)")
     parser.add_argument("--rate", type=float, default=30.0, help="Publish rate in Hz (default: 30.0)")
     parser.add_argument("--mock", action="store_true", help="Run synthetic simulation stream directly")
-    parser.add_argument("--max-points", type=int, default=DEFAULT_MAX_POINTS, help=f"Most points sent per frame (default: {DEFAULT_MAX_POINTS})")
+    parser.add_argument("--max-points", type=int, default=DEFAULT_MAX_POINTS, help=f"Most points sent per frame (default: {DEFAULT_MAX_POINTS}). For more, raise net.core.rmem_max on the Unity machine")
     parser.add_argument("--target-frame", default="base_link", help="TF frame clouds are transformed into (default: base_link)")
     parser.add_argument("--no-tf", action="store_true", help="Skip TF and show the cloud relative to the camera (bare camera, no robot TF)")
     parser.add_argument("--camera-axes", choices=sorted(CAMERA_AXES), default="optical", help="Cloud axis convention, only used with --no-tf (default: optical)")

@@ -123,7 +123,7 @@ public class FastPointCloudRenderer : MonoBehaviour
         try
         {
             udpClient = new UdpClient(listenPort);
-            udpClient.Client.ReceiveBufferSize = 4 * 1024 * 1024;  // A full 60k-point frame is ~540 KB; the OS may cap this
+            udpClient.Client.ReceiveBufferSize = 4 * 1024 * 1024;  // Linux caps this at net.core.rmem_max
             isRunning = true;
             receiveThread = new Thread(ReceiveThreadLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.AboveNormal };
             receiveThread.Start();
