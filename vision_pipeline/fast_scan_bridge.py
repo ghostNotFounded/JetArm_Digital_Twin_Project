@@ -18,7 +18,6 @@ Features:
 
 import sys
 import time
-import collections
 import math
 import random
 import socket
@@ -26,7 +25,7 @@ import struct
 import threading
 import argparse
 import numpy as np
-from typing import Optional, Tuple
+from typing import NamedTuple, Tuple
 
 MAGIC_SYNC = b'\xBB\x5D'  # Sync header bytes (0x5C was the 8-bit chunk count protocol)
 DEFAULT_PORT = 9091
@@ -44,6 +43,8 @@ WORKSPACE_MIN = np.array([-1.8, -1.8, -0.5], dtype=np.float32)  # Target-frame b
 WORKSPACE_MAX = np.array([1.8, 1.8, 1.8], dtype=np.float32)
 TF_WAIT_S = 0.12            # Longest wait, from arrival, for the transform at a cloud's stamp
 MAX_PENDING = 5             # Clouds held while waiting for TF (covers TF_WAIT_S at 30 Hz)
+MIN_CLOCK_RATE = 0.05       # Slowest simulation (real-time factor) the TF wait is stretched for
+MAX_PERIOD_S = 10.0         # Longest camera period believed when judging whether it is gone
 CLOCK_RESET_S = 1.0         # A stamp this far in the past means the clock restarted
 WARN_INTERVAL_S = 2.0
 MAX_DENSE_CELLS = 1 << 25   # Largest voxel table (128 MB of int32) before sorting instead
@@ -64,6 +65,17 @@ def quaternion_to_matrix(x: float, y: float, z: float, w: float) -> np.ndarray:
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
     ], dtype=np.float32)
+
+
+WAIT = object()             # Result of _try_transform: not yet
+NO_POINTS = np.zeros((0, 3), dtype=np.float32)
+NO_COLORS = np.zeros((0, 3), dtype=np.uint8)
+
+
+class PendingCloud(NamedTuple):
+    msg: object
+    topic: str
+    arrival: float
 
 
 class FastScanBridge:
@@ -98,9 +110,11 @@ class FastScanBridge:
         self.running = True
         self.next_due = {}
         self.active_topic = None
-        self.primary_streamed = -SOURCE_TIMEOUT_S
-        self.last_stamp = {}
-        self.pending = collections.deque(maxlen=MAX_PENDING)
+        self.primary_alive = -math.inf
+        self.last_arrival = {}
+        self.period = {}
+        self.clock_rate = {}
+        self.pending = []
         self.pending_ready = threading.Condition()
         self.min_interval = 1.0 / rate_hz
 
@@ -174,10 +188,11 @@ class FastScanBridge:
             self.last_warning[key] = now
             print(f"[\033[93mWARN\033[0m] {text}")
 
-    def _lookup_transform(self, header, deadline: float) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """Rotation and translation taking header.frame_id into the target frame.
+    def _try_transform(self, cloud: "PendingCloud", now: float):
+        """Rotation and translation taking a cloud into the target frame.
 
-        Waits until `deadline` (monotonic) for the transform at the cloud's own stamp.
+        Returns WAIT while the transform at the cloud's own stamp may still arrive,
+        and None if the cloud cannot be placed at all.
         """
         if not self.use_tf:
             return CAMERA_AXES[self.camera_axes], np.zeros(3, dtype=np.float32)
@@ -185,39 +200,61 @@ class FastScanBridge:
         from rclpy.time import Time
         from tf2_ros import TransformException
 
-        source, stamp = header.frame_id, Time.from_msg(header.stamp)
-
-        # A stamp running backwards means the simulation or bag restarted. tf2 would
-        # reject all new transforms as old, so drop its history (static TF survives).
-        last = self.last_stamp.get(source)
-        self.last_stamp[source] = stamp
-        if last is not None and (last - stamp).nanoseconds > CLOCK_RESET_S * 1e9:
-            print("[\033[92mROS 2\033[0m] Clock went backwards; clearing TF history")
-            self.tf_buffer.clear()
-
-        while not self.tf_buffer.can_transform(self.target_frame, source, stamp):
-            try:
-                latest = self.tf_buffer.lookup_transform(self.target_frame, source, Time())
-            except TransformException as ex:
-                self._warn("tf_missing", f"Dropping clouds: no TF {self.target_frame} <- '{source}' ({ex}). "
-                                         "Start robot_state_publisher, or use --no-tf for a bare camera.")
-                return None
-            # Only worth waiting if TF is live and on the cloud's clock
-            lag = (stamp - Time.from_msg(latest.header.stamp)).nanoseconds / 1e9
-            if not 0 <= lag < TF_WAIT_S * 2 or time.monotonic() >= deadline:
+        source, stamp = cloud.msg.header.frame_id, Time.from_msg(cloud.msg.header.stamp)
+        try:
+            if self.tf_buffer.can_transform(self.target_frame, source, stamp):
+                tf = self.tf_buffer.lookup_transform(self.target_frame, source, stamp)
+            else:
+                tf = self.tf_buffer.lookup_transform(self.target_frame, source, Time())
+                # Waiting only helps if TF is live and on the cloud's clock
+                lag = (stamp - Time.from_msg(tf.header.stamp)).nanoseconds / 1e9
+                if 0 <= lag < TF_WAIT_S * 2:
+                    if now < cloud.arrival + self._tf_wait(cloud.topic):
+                        return WAIT
+                elif self.tf_buffer.can_transform(self.target_frame, source, stamp):
+                    return WAIT   # It arrived between the two calls; look it up next time
                 self._warn("tf_stale", f"No TF at the stamp of '{source}' clouds ({lag:.3f}s newer than TF); "
                                        "using the latest. Points may lag while the arm moves.")
-                tf = latest
-                break
-            time.sleep(0.001)
-        else:
-            tf = self.tf_buffer.lookup_transform(self.target_frame, source, stamp)
+        except TransformException as ex:
+            self._warn("tf_missing", f"Dropping clouds: no TF {self.target_frame} <- '{source}' ({ex}). "
+                                     "Start robot_state_publisher, or use --no-tf for a bare camera.")
+            return None
         q, t = tf.transform.rotation, tf.transform.translation
         return quaternion_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z], dtype=np.float32)
 
+    def _tf_wait(self, topic: str) -> float:
+        """Wall time to wait for TF, longer when a simulation runs below real time."""
+        return TF_WAIT_S / self.clock_rate.get(topic, 1.0)
+
+    def _track_clock(self, msg, topic: str, now: float):
+        """Follows a topic's period and clock rate, and notices when its clock restarts."""
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        previous = self.last_arrival.get(topic)
+        self.last_arrival[topic] = (now, stamp)
+        if previous is None:
+            return
+        wall, elapsed = now - previous[0], stamp - previous[1]
+        self.period[topic] = min(wall, MAX_PERIOD_S)
+        if elapsed < -CLOCK_RESET_S:
+            # The simulation or bag restarted. tf2 would reject all new transforms as
+            # old, so drop its history (static TF survives) and the old clouds.
+            print("[\033[92mROS 2\033[0m] Clock went backwards; clearing TF history")
+            self.clock_rate.pop(topic, None)
+            with self.pending_ready:
+                self.pending = [c for c in self.pending if c.topic != topic]
+            if self.tf_buffer is not None:
+                self.tf_buffer.clear()
+        elif elapsed > 0 and wall > 0:
+            rate = min(max(elapsed / wall, MIN_CLOCK_RATE), 1.0)
+            self.clock_rate[topic] = 0.8 * self.clock_rate.get(topic, 1.0) + 0.2 * rate
+
     def _source_allowed(self, topic: str, now: float) -> bool:
         """The requested topic always wins; the fallback only fills in while it yields no frames."""
-        return topic == self.topic or now - self.primary_streamed >= SOURCE_TIMEOUT_S
+        if topic == self.topic:
+            return True
+        # A slow camera or a low --rate is not a missing one
+        timeout = max(SOURCE_TIMEOUT_S, 3 * self.min_interval, 3 * self.period.get(self.topic, SOURCE_TIMEOUT_S))
+        return now - self.primary_alive >= timeout
 
     def _frame_due(self, topic: str, now: float) -> bool:
         """Rate limit against a running deadline, so arrival jitter does not drop frames."""
@@ -231,26 +268,61 @@ class FastScanBridge:
     def _enqueue(self, msg, topic):
         """Subscription callback: hands the cloud to the processing thread."""
         now = time.monotonic()
+        self._track_clock(msg, topic, now)
         if self._source_allowed(topic, now) and self._frame_due(topic, now):
             with self.pending_ready:
-                self.pending.append((msg, topic, now))   # drops the oldest when full
+                self.pending.append(PendingCloud(msg, topic, now))
+                del self.pending[:-MAX_PENDING]
                 self.pending_ready.notify()
 
+    def _next_cloud(self, newest: bool):
+        """Takes a cloud whose transform is known, or (None, None) if none is ready yet."""
+        now = time.monotonic()
+        with self.pending_ready:
+            snapshot = list(self.pending)
+        clouds = [c for c in snapshot if self._source_allowed(c.topic, now)]
+        ready, unplaceable = [], []
+        for cloud in clouds:
+            transform = self._try_transform(cloud, now)
+            if transform is None:
+                unplaceable.append(cloud)
+            elif transform is not WAIT:
+                ready.append((cloud, transform))
+
+        chosen, transform = (ready[-1] if newest else ready[0]) if ready else (None, None)
+        with self.pending_ready:
+            # Forget unplaceable clouds, and those whose source is no longer allowed
+            done = {id(c) for c in unplaceable} | ({id(c) for c in snapshot} - {id(c) for c in clouds})
+            if chosen is not None:
+                done.update(id(c) for c in clouds if c.topic == chosen.topic and c.arrival <= chosen.arrival)
+            self.pending = [c for c in self.pending if id(c) not in done]
+        return chosen, transform
+
     def _process_loop(self):
+        busy = False   # True right after a frame, when ready clouds mean we are falling behind
         while self.running:
             with self.pending_ready:
                 self.pending_ready.wait_for(lambda: self.pending)
-                msg, topic, arrival = self.pending.popleft()
-            if self._source_allowed(topic, time.monotonic()) and self._process_cloud(msg, arrival):
-                now = time.monotonic()
-                if topic == self.topic:
-                    self.primary_streamed = now
-                if topic != self.active_topic:
-                    self.active_topic = topic
-                    print(f"[\033[92mROS 2\033[0m] Streaming from '{topic}'")
+            # Several clouds becoming ready at once after a wait (one TF message can complete
+            # two) are drawn in order; clouds that piled up while processing are skipped.
+            cloud, transform = self._next_cloud(newest=busy)
+            busy = cloud is not None
+            if cloud is None:
+                time.sleep(0.001)   # waiting for TF
+                continue
+            if self._process_cloud(cloud.msg, transform):
+                if cloud.topic == self.topic:
+                    self.primary_alive = time.monotonic()
+                if cloud.topic != self.active_topic:
+                    self.active_topic = cloud.topic
+                    print(f"[\033[92mROS 2\033[0m] Streaming from '{cloud.topic}'")
 
-    def _process_cloud(self, msg, arrival: float) -> bool:
-        """High-speed vectorized PointCloud2 unpacker. True if a frame was streamed."""
+    def _process_cloud(self, msg, transform) -> bool:
+        """High-speed vectorized PointCloud2 unpacker.
+
+        True if the cloud was shown, which includes an empty one: a camera seeing
+        nothing in range is alive, and Unity must clear the previous scan.
+        """
         t_start = time.perf_counter()
 
         # Fast byte buffer extraction using numpy structured array
@@ -258,7 +330,8 @@ class FastScanBridge:
             point_step = msg.point_step
             num_points = msg.width * msg.height
             if num_points == 0:
-                return False
+                self.stream_point_cloud(NO_POINTS, NO_COLORS)
+                return True
 
             # Find field offsets
             offset_x = 0
@@ -274,7 +347,11 @@ class FastScanBridge:
             # Vectorized float32 extraction
             # strides honour row padding; nothing is copied until a field is ravelled
             end = '>' if msg.is_bigendian else '<'
-            strides = (msg.row_step, point_step)
+            # some drivers leave row_step unset
+            row_step = msg.row_step
+            if row_step < msg.width * point_step or row_step * msg.height > len(msg.data):
+                row_step = msg.width * point_step
+            strides = (row_step, point_step)
 
             def field(offset, dtype):
                 return np.ndarray((msg.height, msg.width), dtype, msg.data, offset, strides).ravel()
@@ -283,12 +360,7 @@ class FastScanBridge:
             y = field(offset_y, end + 'f4')
             z = field(offset_z, end + 'f4')
 
-            t_tf = time.perf_counter()
-            transform = self._lookup_transform(msg.header, arrival + TF_WAIT_S)
-            if transform is None:
-                return False
             rotation, translation = transform
-            t_start += time.perf_counter() - t_tf   # waiting for TF is not processing
 
             # Sensor range filter (NaN and inf compare false), independent of axis convention
             with np.errstate(invalid='ignore', over='ignore'):
@@ -298,15 +370,17 @@ class FastScanBridge:
             # Into the target frame, then workspace boundary filter
             # (3, N) layout: each axis is contiguous, which is much faster than (N, 3)
             xyz = rotation @ np.stack((x[valid], y[valid], z[valid])) + translation[:, None]
-            inside = np.ones(xyz.shape[1], dtype=bool)
-            for axis in range(3):
-                inside &= (xyz[axis] > WORKSPACE_MIN[axis]) & (xyz[axis] < WORKSPACE_MAX[axis])
-            if not inside.all():
-                xyz, valid = xyz[:, inside], valid[inside]
+            if self.use_tf:   # the box is around base_link; a bare camera has only the range limit
+                inside = np.ones(xyz.shape[1], dtype=bool)
+                for axis in range(3):
+                    inside &= (xyz[axis] > WORKSPACE_MIN[axis]) & (xyz[axis] < WORKSPACE_MAX[axis])
+                if not inside.all():
+                    xyz, valid = xyz[:, inside], valid[inside]
             pts = xyz.T
 
             if len(pts) == 0:
-                return False
+                self.stream_point_cloud(NO_POINTS, NO_COLORS)
+                return True
 
             # Colors
             if offset_rgb != -1:
@@ -363,8 +437,6 @@ class FastScanBridge:
     def stream_point_cloud(self, points: np.ndarray, colors: np.ndarray) -> int:
         """Packs points into MTU-safe binary UDP chunks, returns the number of points sent."""
         total_pts = len(points)
-        if total_pts == 0:
-            return 0
 
         if total_pts > self.max_points:
             # Subsample evenly over the whole cloud, so no region is lost
@@ -379,7 +451,7 @@ class FastScanBridge:
         wire["rgb"] = colors
 
         self.frame_id = (self.frame_id + 1) & 0xFFFF
-        total_chunks = int(math.ceil(total_pts / MAX_POINTS_PER_CHUNK))
+        total_chunks = max(1, int(math.ceil(total_pts / MAX_POINTS_PER_CHUNK)))  # empty frame: one empty chunk
 
         for chunk_idx in range(total_chunks):
             start = chunk_idx * MAX_POINTS_PER_CHUNK
