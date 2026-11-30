@@ -75,6 +75,10 @@ public class FastPointCloudRenderer : MonoBehaviour
     private Vector2[] quadCorners = new Vector2[0];
     private int[] quadIndices = new int[0];
 
+    private bool hasStream = false;
+    private float lastFrameTime = 0f;
+    private float lastFrameInterval = 0f;
+
     private int frameCounter = 0;
     private float fpsTimer = 0f;
 
@@ -290,6 +294,20 @@ public class FastPointCloudRenderer : MonoBehaviour
         Tuple<Vector3[], Color32[]> latest = null;
         while (completedFrames.TryDequeue(out var frameData)) latest = frameData;
 
+        float now = Time.realtimeSinceStartup;
+        if (latest != null)
+        {
+            lastFrameInterval = hasStream ? now - lastFrameTime : 0f;
+            lastFrameTime = now;
+            hasStream = true;
+        }
+        else if (hasStream && now - lastFrameTime > Mathf.Max(1f, 3f * Mathf.Min(lastFrameInterval, 10f)))
+        {
+            // The stream stopped: do not present its last scan as live
+            hasStream = false;
+            ClearPoints();
+        }
+
         if (!renderPointCloud)
         {
             if (pointMesh.vertexCount > 0) pointMesh.Clear();
@@ -306,8 +324,12 @@ public class FastPointCloudRenderer : MonoBehaviour
 
     private void ApplyPointCloudMesh(Vector3[] points, Color32[] colors)
     {
+        if (points.Length == 0)
+        {
+            ClearPoints();
+            return;
+        }
         totalPointsRendered = points.Length;
-        if (totalPointsRendered == 0) return;
 
         // Apply transform calibration
         Quaternion rot = Quaternion.Euler(scanEulerRotation);
@@ -332,6 +354,12 @@ public class FastPointCloudRenderer : MonoBehaviour
         pointMesh.SetUVs(0, quadCorners, 0, vertexCount);
         pointMesh.SetIndices(quadIndices, 0, vertexCount, MeshTopology.Quads, 0, false);
         pointMesh.RecalculateBounds();
+    }
+
+    private void ClearPoints()
+    {
+        pointMesh.Clear();
+        totalPointsRendered = 0;
     }
 
     private void EnsureQuadCapacity(int pointCount)
@@ -364,15 +392,14 @@ public class FastPointCloudRenderer : MonoBehaviour
         GUI.Box(hudRect, "<b>Live 3D Scan Streamer (Gazebo / Orbbec)</b>");
         GUILayout.BeginArea(new Rect(hudRect.x + 10, hudRect.y + 24, width - 20, height - 28));
 
-        GUILayout.Label($"<b>Status:</b> {(totalPointsRendered > 0 ? "<color=#4cd137>Streaming Active</color>" : "<color=#fbc531>Waiting for UDP 9091</color>")}");
+        GUILayout.Label($"<b>Status:</b> {(hasStream ? "<color=#4cd137>Streaming Active</color>" : "<color=#fbc531>Waiting for UDP 9091</color>")}");
         GUILayout.Label($"<b>Points:</b> {totalPointsRendered:N0} | <b>Stream Rate:</b> {streamFPS:F1} FPS");
 
         GUILayout.BeginHorizontal();
         renderPointCloud = GUILayout.Toggle(renderPointCloud, " Render Points");
         if (GUILayout.Button("Reset Mesh", GUILayout.Width(90)))
         {
-            pointMesh.Clear();
-            totalPointsRendered = 0;
+            ClearPoints();
         }
         GUILayout.EndHorizontal();
 
