@@ -275,6 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("--voxel", type=float, default=0.012, help="Voxel downsampling size in meters (default: 0.012 = 12mm)")
     parser.add_argument("--rate", type=float, default=30.0, help="Publish rate in Hz (default: 30.0)")
     parser.add_argument("--mock", action="store_true", help="Run synthetic simulation stream directly")
+    parser.add_argument("--require-ros", action="store_true", help="Exit instead of falling back to the synthetic stream when ROS 2 is unavailable")
     args = parser.parse_args()
 
     bridge = FastScanBridge(target_ip=args.ip, port=args.port, voxel_size=args.voxel, rate_hz=args.rate, topic=args.topic)
@@ -290,6 +291,8 @@ if __name__ == "__main__":
                     time.sleep(0.5)
             except KeyboardInterrupt:
                 print("Bridge terminated.")
+        elif args.require_ros:
+            sys.exit("ROS 2 is not available and --require-ros was given.")
         else:
             print("No ROS 2 found. Falling back to real-time synthetic simulation stream...")
             bridge.run_mock_simulation_stream()
