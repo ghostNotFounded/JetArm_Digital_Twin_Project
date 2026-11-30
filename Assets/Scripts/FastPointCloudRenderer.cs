@@ -53,10 +53,11 @@ public class FastPointCloudRenderer : MonoBehaviour
     private class FrameReassembly
     {
         public int TotalChunks;
-        public int TotalPointsReceived;
         public Dictionary<int, Tuple<Vector3[], Color32[]>> Chunks = new Dictionary<int, Tuple<Vector3[], Color32[]>>();
         public float Timestamp;
     }
+    private const float FrameTimeoutSeconds = 0.25f;
+    private readonly List<ushort> staleKeys = new List<ushort>();
     private readonly Dictionary<ushort, FrameReassembly> frameBuffers = new Dictionary<ushort, FrameReassembly>();
 
     // Completed Frames Queue (Thread-Safe)
@@ -206,26 +207,24 @@ public class FastPointCloudRenderer : MonoBehaviour
 
         lock (frameBuffers)
         {
-            if (!frameBuffers.TryGetValue(frameId, out FrameReassembly frame))
-            {
-                frame = new FrameReassembly { TotalChunks = totalChunks, Timestamp = (float)Clock.Elapsed.TotalSeconds };
-                frameBuffers[frameId] = frame;
+            float now = (float)Clock.Elapsed.TotalSeconds;
 
-                // Cleanup stale frames (older than 1.0s)
-                if (frameBuffers.Count > 10)
-                {
-                    List<ushort> staleKeys = new List<ushort>();
-                    float now = (float)Clock.Elapsed.TotalSeconds;
-                    foreach (var kvp in frameBuffers)
-                    {
-                        if (now - kvp.Value.Timestamp > 0.5f) staleKeys.Add(kvp.Key);
-                    }
-                    foreach (var k in staleKeys) frameBuffers.Remove(k);
-                }
+            // Drop frames that can no longer complete (a chunk was lost)
+            staleKeys.Clear();
+            foreach (var kvp in frameBuffers)
+            {
+                if (now - kvp.Value.Timestamp > FrameTimeoutSeconds) staleKeys.Add(kvp.Key);
+            }
+            foreach (var k in staleKeys) frameBuffers.Remove(k);
+
+            // A different chunk count means the id was reused by another frame
+            if (!frameBuffers.TryGetValue(frameId, out FrameReassembly frame) || frame.TotalChunks != totalChunks)
+            {
+                frame = new FrameReassembly { TotalChunks = totalChunks, Timestamp = now };
+                frameBuffers[frameId] = frame;
             }
 
             frame.Chunks[chunkIdx] = new Tuple<Vector3[], Color32[]>(chunkPts, chunkCols);
-            frame.TotalPointsReceived += pointCount;
 
             // If all chunks received, assemble full frame!
             if (frame.Chunks.Count >= frame.TotalChunks)
@@ -238,8 +237,11 @@ public class FastPointCloudRenderer : MonoBehaviour
 
     private void AssembleAndEnqueueFrame(FrameReassembly frame)
     {
-        Vector3[] allPts = new Vector3[frame.TotalPointsReceived];
-        Color32[] allCols = new Color32[frame.TotalPointsReceived];
+        int total = 0;
+        foreach (var chunk in frame.Chunks.Values) total += chunk.Item1.Length;
+
+        Vector3[] allPts = new Vector3[total];
+        Color32[] allCols = new Color32[total];
 
         int destIndex = 0;
         for (int i = 0; i < frame.TotalChunks; i++)

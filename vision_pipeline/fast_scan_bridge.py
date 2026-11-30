@@ -19,6 +19,7 @@ Features:
 import sys
 import time
 import math
+import random
 import socket
 import struct
 import threading
@@ -87,7 +88,8 @@ class FastScanBridge:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
 
-        self.frame_id = 0
+        # Random start, so a restarted bridge does not reuse ids still buffered in Unity
+        self.frame_id = random.randrange(0x10000)
         self.running = True
         self.next_due = 0.0
         self.active_topic = None
