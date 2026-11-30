@@ -79,7 +79,7 @@ To achieve true real-time sub-second updates ($\ge 30\,\text{FPS}$, $<20\,\text{
     \tikzstyle{proc} = [rectangle, draw, fill=green!15, text width=3.0cm, text centered, rounded corners, minimum height=1.2cm, font=\small]
     \tikzstyle{arrow} = [draw, -latex', very thick]
     
-    \node [proc] (ros) {\textbf{ROS 2 Topic}\\ \texttt{/scan/points} (Gazebo)\\ \texttt{/camera/depth/points}};
+    \node [proc] (ros) {\textbf{ROS 2 Topic}\\ \texttt{/depth\_cam/points} (Gazebo)\\ \texttt{/camera/depth/points}};
     \node [proc, right=0.8cm of ros] (bridge) {\textbf{fast\_scan\_bridge.py}\\ Vectorized NumPy Filter\\ Voxel Decimation ($<8\,\text{ms}$)};
     \node [proc, right=0.8cm of bridge] (udp) {\textbf{UDP Socket (9091)}\\ MTU Chunking\\ ($<2\,\text{ms}$)};
     \node [proc, right=0.8cm of udp] (unity) {\textbf{Unity 6 Engine}\\ \texttt{FastPointCloudRenderer}\\ GPU Point Mesh ($>60\,\text{FPS}$)};
@@ -112,24 +112,24 @@ This reduces point count from $174{,}000$ to approximately $6{,}000 - 12{,}000$ 
 To guarantee transmission across standard local Wi-Fi and Ethernet without packet fragmentation, points are partitioned into chunks bounded by the Maximum Transmission Unit (MTU $\le 1472$ bytes).
 
 \subsection{Packet Layout (Port 9091)}
-Each chunk carries an 8-byte header followed by up to 150 points (each 9 bytes):
+Each chunk carries a 10-byte header followed by up to 150 points (each 9 bytes):
 \begin{itemize}
-    \item \textbf{Header (8 Bytes):}
+    \item \textbf{Header (10 Bytes):}
     \begin{itemize}
-        \item \texttt{Magic Sync (2B)}: \texttt{0xBB 0x5C}
-        \item \texttt{Frame ID (2B)}: 16-bit monotonic frame counter
-        \item \texttt{Chunk Index (1B)}: Current chunk index ($0 \le c < C$)
-        \item \texttt{Total Chunks (1B)}: Total chunk count $C$ in current frame
+        \item \texttt{Magic Sync (2B)}: \texttt{0xBB 0x5D}
+        \item \texttt{Frame ID (2B)}: 16-bit frame counter, wrapping, random start
+        \item \texttt{Chunk Index (2B)}: Current chunk index ($0 \le c < C$)
+        \item \texttt{Total Chunks (2B)}: Total chunk count $C$ in current frame
         \item \texttt{Point Count (2B)}: Number of points $M$ in this chunk ($M \le 150$)
     \end{itemize}
     \item \textbf{Point Data ($M \times 9$ Bytes):}
     \begin{itemize}
-        \item $X, Y, Z$: Each encoded as a big-endian \texttt{int16} scaled by $0.1\,\text{mm}$ ($[-32767 \dots 32767]$ covering $\pm 3.27\,\text{m}$ range).
+        \item $X, Y, Z$: In the robot's \texttt{base\_link} frame (X forward, Y left, Z up), transformed through TF by the bridge. Each encoded as a big-endian \texttt{int16} scaled by $0.1\,\text{mm}$ ($[-32767 \dots 32767]$ covering $\pm 3.27\,\text{m}$ range).
         \item $R, G, B$: 3 unsigned bytes for true color or depth elevation shading.
     \end{itemize}
 \end{itemize}
 
-Total chunk size is $8 + 150 \times 9 = 1358\,\text{bytes} < 1472\,\text{bytes}$, ensuring zero IP packet fragmentation.
+Total chunk size is $10 + 150 \times 9 = 1360\,\text{bytes} < 1472\,\text{bytes}$, ensuring zero IP packet fragmentation.
 
 \section{Summary of Work Completed}
 
@@ -144,7 +144,7 @@ The following production components have been developed, validated, and pushed t
 \midrule
 \texttt{fast\_scan\_bridge.py} & Python 3 / NumPy / ROS 2 & In-memory PointCloud2 voxel decimation \& UDP streamer \\
 \texttt{FastPointCloudRenderer.cs} & C\# / Unity 6 & Multi-threaded UDP receiver \& real-time GPU point mesh \\
-\texttt{fast\_gazebo\_scan.launch.py} & Python / ROS 2 Launch & Ignition Gazebo parameter bridge \& optical TF broadcaster \\
+\texttt{fast\_gazebo\_scan.launch.py} & Python / ROS 2 Launch & Ignition Gazebo point cloud bridge \& Unity streamer \\
 \texttt{JetArmController.cs} & C\# / ArticulationBody & Draggable UI sliders, teleop keys \& Tabletop Collision Guard \\
 \texttt{fast\_jetarm\_bridge.py} & Python 3 / rclpy & Sub-20ms differential delta bridge \& hardware FK safety guard \\
 \texttt{TouchRelay.cs} & C\# / Physics Triggers & Tabletop trigger relay for end-effector contact detection \\
@@ -178,27 +178,29 @@ Unity Import / Render & 1,500 ms (AssetDatabase) & 1.4 ms (GPU MeshTopology) & $
 \subsection{1. Running the Fast 3D Scan Bridge}
 To launch the real-time scanning streamer from ROS 2 (Gazebo or Orbbec camera):
 \begin{lstlisting}[language=bash]
-python3 vision_pipeline/fast\_scan\_bridge.py --topic /camera/depth/points --rate 30
+python3 vision_pipeline/fast_scan_bridge.py --topic /camera/depth/points --rate 30
 \end{lstlisting}
+The bridge needs TF from \texttt{base\_link} to the cloud's frame (\texttt{robot\_state\_publisher}). For a bare camera without the robot, add \texttt{--no-tf}.
+
 For Gazebo Ignition simulation scanning:
 \begin{lstlisting}[language=bash]
-python3 vision_pipeline/fast\_scan\_bridge.py --topic /scan/points --rate 30
+python3 vision_pipeline/fast_scan_bridge.py --topic /depth_cam/points --rate 30
 \end{lstlisting}
 For standalone test bench without active ROS 2 hardware:
 \begin{lstlisting}[language=bash]
-python3 vision_pipeline/fast\_scan\_bridge.py --mock --rate 30
+python3 vision_pipeline/fast_scan_bridge.py --mock --rate 30
 \end{lstlisting}
 
 \subsection{2. Launching Gazebo Depth Camera Bridge}
-To bridge Gazebo Ignition topics into ROS 2 Humble:
+With the simulation running (\texttt{worlds.launch.py}), bridge its depth camera into ROS 2 Humble and start the Unity streamer:
 \begin{lstlisting}[language=bash]
-ros2 launch robot_gazebo fast_gazebo_scan.launch.py
+ros2 launch robot_gazebo fast_gazebo_scan.launch.py unity_ip:=127.0.0.1
 \end{lstlisting}
 
 \subsection{3. Viewing in Unity Digital Twin}
 1. Open the project in Unity 6 Hub.
 2. Open \texttt{Assets/Scenes/SampleScene.unity}.
-3. Attach \texttt{FastPointCloudRenderer.cs} to any GameObject in the scene.
+3. Attach \texttt{FastPointCloudRenderer.cs} to an empty child of the robot's \texttt{base\_link} with an identity transform.
 4. Press \textbf{Play}. Live 3D points appear instantaneously in the digital twin in lockstep with the robot arm motion.
 
 \end{document}
