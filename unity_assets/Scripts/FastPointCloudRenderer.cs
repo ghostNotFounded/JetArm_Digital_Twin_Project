@@ -43,7 +43,10 @@ public class FastPointCloudRenderer : MonoBehaviour
     // UDP & Threading
     private UdpClient udpClient;
     private Thread receiveThread;
-    private bool isRunning = false;
+    private volatile bool isRunning = false;
+
+    // UnityEngine.Time is main-thread only; the receive thread uses this instead
+    private static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
 
     // Reassembly buffer: FrameID -> (TotalChunks, Dictionary<ChunkIdx, (Vector3[], Color32[])>)
     private class FrameReassembly
@@ -127,9 +130,10 @@ public class FastPointCloudRenderer : MonoBehaviour
             udpClient.Close();
             udpClient = null;
         }
-        if (receiveThread != null && receiveThread.IsAlive)
+        if (receiveThread != null)
         {
-            receiveThread.Abort();
+            // Closing the socket unblocks Receive(), so the loop exits by itself
+            receiveThread.Join(500);
             receiveThread = null;
         }
     }
@@ -138,11 +142,13 @@ public class FastPointCloudRenderer : MonoBehaviour
     {
         IPEndPoint remoteEP = new IPEndPoint(IPAddress.Any, 0);
 
-        while (isRunning && udpClient != null)
+        UdpClient client = udpClient;
+
+        while (isRunning)
         {
             try
             {
-                byte[] packet = udpClient.Receive(ref remoteEP);
+                byte[] packet = client.Receive(ref remoteEP);
                 ProcessIncomingPacket(packet);
             }
             catch (SocketException)
@@ -199,14 +205,14 @@ public class FastPointCloudRenderer : MonoBehaviour
         {
             if (!frameBuffers.TryGetValue(frameId, out FrameReassembly frame))
             {
-                frame = new FrameReassembly { TotalChunks = totalChunks, Timestamp = Time.realtimeSinceStartup };
+                frame = new FrameReassembly { TotalChunks = totalChunks, Timestamp = (float)Clock.Elapsed.TotalSeconds };
                 frameBuffers[frameId] = frame;
 
                 // Cleanup stale frames (older than 1.0s)
                 if (frameBuffers.Count > 10)
                 {
                     List<ushort> staleKeys = new List<ushort>();
-                    float now = Time.realtimeSinceStartup;
+                    float now = (float)Clock.Elapsed.TotalSeconds;
                     foreach (var kvp in frameBuffers)
                     {
                         if (now - kvp.Value.Timestamp > 0.5f) staleKeys.Add(kvp.Key);
