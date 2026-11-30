@@ -9,7 +9,7 @@ Features:
 1. Vectorized NumPy PointCloud2 buffer extraction (< 3ms for 170k points).
 2. Spatial Bounding Box & In-Memory Voxel Decimation (< 8ms).
 3. Dual-Source ROS 2 listener:
-   - Gazebo Ignition: /scan/points or /depth_cam/points
+   - Gazebo Ignition: /depth_cam/points
    - Physical Orbbec Gemini: /camera/depth/points
    - Built-in Mock/Playback mode for testing without active hardware.
 4. Fast UDP Chunking Protocol (Port 9091) transmitting point deltas to Unity.
@@ -76,13 +76,13 @@ class FastScanBridge:
             self.node.create_subscription(PointCloud2, self.topic, self._ros_callback, qos)
             
             # Also listen to Gazebo ignition default point topic as fallback
-            if self.topic != "/scan/points":
-                self.node.create_subscription(PointCloud2, "/scan/points", self._ros_callback, qos)
+            if self.topic != "/depth_cam/points":
+                self.node.create_subscription(PointCloud2, "/depth_cam/points", self._ros_callback, qos)
 
             self.ros_thread = threading.Thread(target=rclpy.spin, args=(self.node,), daemon=True)
             self.ros_thread.start()
             self.has_ros2 = True
-            print(f"[\033[92mROS 2\033[0m] Subscribed to '{self.topic}' and '/scan/points'")
+            print(f"[\033[92mROS 2\033[0m] Subscribed to '{self.topic}' and '/depth_cam/points'")
         except Exception as ex:
             print(f"[\033[93mINFO\033[0m] Native ROS 2 not active ({ex}). Running in standalone/playback streaming mode.")
             self.has_ros2 = False

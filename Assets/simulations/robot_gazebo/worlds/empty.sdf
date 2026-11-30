@@ -19,6 +19,11 @@
       name="ignition::gazebo::systems::SceneBroadcaster">
     </plugin>
     <plugin
+      filename="ignition-gazebo-sensors-system"
+      name="ignition::gazebo::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin
       filename="ignition-gazebo-contact-system"
       name="gz::sim::systems::Contact">
     </plugin>

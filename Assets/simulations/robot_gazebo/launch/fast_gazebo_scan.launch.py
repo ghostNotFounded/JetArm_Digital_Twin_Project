@@ -15,7 +15,7 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-POINTS_TOPIC = '/scan/points'
+POINTS_TOPIC = '/depth_cam/points'
 
 
 def find_bridge_script():

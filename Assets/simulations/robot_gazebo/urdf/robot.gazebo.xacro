@@ -5,6 +5,9 @@
     <!-- ign_joint_control -->
     <xacro:include filename="$(find robot_gazebo)/urdf/jetarm.gazebo.xacro"/>
 
+    <!-- depth camera sensor -->
+    <xacro:include filename="$(find robot_gazebo)/urdf/camera.gazebo.xacro"/>
+
     <gazebo>
         <!-- Joint state publisher -->
          <!--<plugin filename="ign_ros2_control-system" name="ign_ros2_control::IgnitionROS2ControlPlugin"> -->

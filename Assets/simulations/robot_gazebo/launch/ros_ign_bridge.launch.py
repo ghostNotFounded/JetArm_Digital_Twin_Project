@@ -13,7 +13,12 @@ def launch_setup(context):
     # nav = LaunchConfiguration('nav', default='false').perform(context)
     # nav_arg = DeclareLaunchArgument('nav',default_value=nav)
 
-    remappings_default = [("/odom/tf", "tf")]
+    remappings_default = [
+        ("/odom/tf", "tf"),
+        # Keep the ROS names used before the sensor became an rgbd_camera
+        ("/depth_cam/image", "/depth_cam/depth_cam"),
+        ("/depth_cam/camera_info", "/depth_cam/rgb/camera_info"),
+    ]
     # if nav == 'true':
         # remappings_default += [("/controller/cmd_vel", "/cmd_vel")]
 
@@ -34,12 +39,11 @@ def launch_setup(context):
                 '/joint_states@sensor_msgs/msg/JointState[ignition.msgs.Model',
                 # Lidar (IGN -> ROS2)
                 '/scan@sensor_msgs/msg/LaserScan[ignition.msgs.LaserScan',
-                '/scan/points@sensor_msgs/msg/PointCloud2[ignition.msgs.PointCloudPacked',
                 # IMU (IGN -> ROS2)
                 # '/imu@sensor_msgs/msg/Imu[ignition.msgs.IMU',
                 # Camera (IGN -> ROS2)
-                '/depth_cam/depth_cam@sensor_msgs/msg/Image[ignition.msgs.Image',
-                '/depth_cam/rgb/camera_info@sensor_msgs/msg/CameraInfo[ignition.msgs.CameraInfo',
+                '/depth_cam/image@sensor_msgs/msg/Image[ignition.msgs.Image',
+                '/depth_cam/camera_info@sensor_msgs/msg/CameraInfo[ignition.msgs.CameraInfo',
                 ],
         remappings=remappings_default,
         output='screen'
