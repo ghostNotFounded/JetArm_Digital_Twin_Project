@@ -26,9 +26,10 @@ import argparse
 import numpy as np
 from typing import Optional, Tuple
 
-MAGIC_SYNC = b'\xBB\x5C'  # Sync header bytes
+MAGIC_SYNC = b'\xBB\x5D'  # Sync header bytes (0x5C was the 8-bit chunk count protocol)
 DEFAULT_PORT = 9091
-MAX_POINTS_PER_CHUNK = 150  # 150 * 9 bytes = 1350 bytes < standard MTU 1472
+MAX_POINTS_PER_CHUNK = 150  # 10 + 150 * 9 bytes = 1360 bytes < standard MTU 1472
+DEFAULT_MAX_POINTS = 60000
 SCALE_MM = 10000.0          # 0.1mm integer precision
 
 MIN_RANGE, MAX_RANGE = 0.15, 1.8   # Usable sensor range (m)
@@ -64,6 +65,7 @@ class FastScanBridge:
                  rate_hz: float = 30.0,
                  topic: str = "/camera/depth/points",
                  target_frame: str = "base_link",
+                 max_points: int = DEFAULT_MAX_POINTS,
                  use_tf: bool = True,
                  camera_axes: str = "optical"):
         self.target_ip = target_ip
@@ -72,6 +74,7 @@ class FastScanBridge:
         self.rate_hz = rate_hz
         self.topic = topic
         self.target_frame = target_frame
+        self.max_points = min(max_points, MAX_POINTS_PER_CHUNK * 0xFFFF)
         self.use_tf = use_tf
         self.camera_axes = camera_axes
         self.tf_buffer = None
@@ -238,10 +241,10 @@ class FastScanBridge:
             pts_decimated, cols_decimated = self.voxel_grid_filter(pts, cols, self.voxel_size)
 
             # Transmit to Unity
-            self.stream_point_cloud(pts_decimated, cols_decimated)
+            sent = self.stream_point_cloud(pts_decimated, cols_decimated)
             self.last_send_time = now
             dt_ms = (time.perf_counter() - t_start) * 1000.0
-            print(f"[\033[92mFAST SCAN\033[0m] Frame {self.frame_id}: {len(pts_decimated)} points streamed | Processing: {dt_ms:.2f}ms")
+            print(f"[\033[92mFAST SCAN\033[0m] Frame {self.frame_id}: {sent} points streamed | Processing: {dt_ms:.2f}ms")
 
         except Exception as e:
             print(f"Scan unpack error: {e}")
@@ -268,11 +271,19 @@ class FastScanBridge:
             _, kept = np.unique(keys, return_index=True)
         return points[kept], colors[kept]
 
-    def stream_point_cloud(self, points: np.ndarray, colors: np.ndarray):
-        """Packs points into MTU-safe binary UDP chunks and transmits to Unity."""
+    def stream_point_cloud(self, points: np.ndarray, colors: np.ndarray) -> int:
+        """Packs points into MTU-safe binary UDP chunks, returns the number of points sent."""
         total_pts = len(points)
         if total_pts == 0:
-            return
+            return 0
+
+        if total_pts > self.max_points:
+            # Subsample evenly over the whole cloud, so no region is lost
+            keep = np.linspace(0, total_pts - 1, self.max_points).astype(np.int64)
+            self._warn("subsample", f"Subsampled {total_pts} points to {self.max_points}; "
+                                    "raise --voxel or --max-points.")
+            points, colors = points[keep], colors[keep]
+            total_pts = self.max_points
 
         wire = np.empty(total_pts, dtype=POINT_DTYPE)
         wire["xyz"] = np.clip(np.rint(points * SCALE_MM), -32767, 32767)
@@ -280,18 +291,18 @@ class FastScanBridge:
 
         self.frame_id = (self.frame_id + 1) & 0xFFFF
         total_chunks = int(math.ceil(total_pts / MAX_POINTS_PER_CHUNK))
-        total_chunks = min(total_chunks, 255)
 
         for chunk_idx in range(total_chunks):
             start = chunk_idx * MAX_POINTS_PER_CHUNK
             end = min(start + MAX_POINTS_PER_CHUNK, total_pts)
             count = end - start
 
-            # Chunk Header: [MAGIC(2B), FrameID(2B), ChunkIdx(1B), TotalChunks(1B), Count(2B)] = 8 bytes
-            header = struct.pack(">2sHBBH", MAGIC_SYNC, self.frame_id, chunk_idx, total_chunks, count)
+            # Chunk Header: [MAGIC(2B), FrameID(2B), ChunkIdx(2B), TotalChunks(2B), Count(2B)] = 10 bytes
+            header = struct.pack(">2sHHHH", MAGIC_SYNC, self.frame_id, chunk_idx, total_chunks, count)
             
             packet = header + wire[start:end].tobytes()
             self.sock.sendto(packet, (self.target_ip, self.port))
+        return total_pts
 
     def run_mock_simulation_stream(self):
         """Generates real-time synthetic scanning stream when physical camera / Gazebo is idle."""
@@ -370,6 +381,7 @@ if __name__ == "__main__":
     parser.add_argument("--voxel", type=float, default=0.012, help="Voxel downsampling size in meters (default: 0.012 = 12mm)")
     parser.add_argument("--rate", type=float, default=30.0, help="Publish rate in Hz (default: 30.0)")
     parser.add_argument("--mock", action="store_true", help="Run synthetic simulation stream directly")
+    parser.add_argument("--max-points", type=int, default=DEFAULT_MAX_POINTS, help=f"Most points sent per frame (default: {DEFAULT_MAX_POINTS})")
     parser.add_argument("--target-frame", default="base_link", help="TF frame clouds are transformed into (default: base_link)")
     parser.add_argument("--no-tf", action="store_true", help="Skip TF and show the cloud relative to the camera (bare camera, no robot TF)")
     parser.add_argument("--camera-axes", choices=sorted(CAMERA_AXES), default="optical", help="Cloud axis convention, only used with --no-tf (default: optical)")
@@ -377,7 +389,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     bridge = FastScanBridge(target_ip=args.ip, port=args.port, voxel_size=args.voxel, rate_hz=args.rate, topic=args.topic,
-                            target_frame=args.target_frame, use_tf=not args.no_tf, camera_axes=args.camera_axes)
+                            target_frame=args.target_frame, max_points=args.max_points,
+                            use_tf=not args.no_tf, camera_axes=args.camera_axes)
     
     if args.mock:
         bridge.run_mock_simulation_stream()

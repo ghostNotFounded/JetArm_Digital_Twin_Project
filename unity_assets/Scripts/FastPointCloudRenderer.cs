@@ -41,6 +41,7 @@ public class FastPointCloudRenderer : MonoBehaviour
     public bool showScanHUD = true;
 
     // UDP & Threading
+    private const int HeaderSize = 10;
     private UdpClient udpClient;
     private Thread receiveThread;
     private volatile bool isRunning = false;
@@ -110,7 +111,7 @@ public class FastPointCloudRenderer : MonoBehaviour
         try
         {
             udpClient = new UdpClient(listenPort);
-            udpClient.Client.ReceiveBufferSize = 262144;
+            udpClient.Client.ReceiveBufferSize = 4 * 1024 * 1024;  // A full 60k-point frame is ~540 KB; the OS may cap this
             isRunning = true;
             receiveThread = new Thread(ReceiveThreadLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.AboveNormal };
             receiveThread.Start();
@@ -164,23 +165,24 @@ public class FastPointCloudRenderer : MonoBehaviour
 
     private void ProcessIncomingPacket(byte[] packet)
     {
-        if (packet.Length < 8) return;
+        if (packet.Length < HeaderSize) return;
 
-        // Check Magic Sync: 0xBB 0x5C
-        if (packet[0] != 0xBB || packet[1] != 0x5C) return;
+        // Check Magic Sync: 0xBB 0x5D
+        if (packet[0] != 0xBB || packet[1] != 0x5D) return;
 
         ushort frameId = (ushort)((packet[2] << 8) | packet[3]);
-        int chunkIdx = packet[4];
-        int totalChunks = packet[5];
-        ushort pointCount = (ushort)((packet[6] << 8) | packet[7]);
+        int chunkIdx = (packet[4] << 8) | packet[5];
+        int totalChunks = (packet[6] << 8) | packet[7];
+        int pointCount = (packet[8] << 8) | packet[9];
+        if (chunkIdx >= totalChunks) return;
 
-        if (packet.Length < 8 + pointCount * 9) return;
+        if (packet.Length < HeaderSize + pointCount * 9) return;
 
         Vector3[] chunkPts = new Vector3[pointCount];
         Color32[] chunkCols = new Color32[pointCount];
 
         const float invScale = 1.0f / 10000.0f; // Scale 0.1mm back to meters
-        int offset = 8;
+        int offset = HeaderSize;
 
         for (int i = 0; i < pointCount; i++)
         {
