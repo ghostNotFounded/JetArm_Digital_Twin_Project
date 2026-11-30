@@ -129,7 +129,7 @@ Each chunk carries a 10-byte header followed by up to 150 points (each 9 bytes):
     \end{itemize}
 \end{itemize}
 
-Total chunk size is $10 + 150 \times 9 = 1360\,\text{bytes} < 1472\,\text{bytes}$, ensuring zero IP packet fragmentation.
+Total chunk size is $10 + 150 \times 9 = 1360\,\text{bytes} < 1472\,\text{bytes}$, ensuring zero IP packet fragmentation. A frame holds at most 24{,}000 points by default (160 chunks), so that it fits the default Linux receive buffer; for a larger \texttt{--max-points}, raise \texttt{net.core.rmem\_max} on the Unity machine.
 
 \section{Summary of Work Completed}
 
@@ -195,6 +195,11 @@ python3 vision_pipeline/fast_scan_bridge.py --mock --rate 30
 With the simulation running (\texttt{worlds.launch.py}), bridge its depth camera into ROS 2 Humble and start the Unity streamer:
 \begin{lstlisting}[language=bash]
 ros2 launch robot_gazebo fast_gazebo_scan.launch.py unity_ip:=127.0.0.1
+\end{lstlisting}
+If only the \texttt{robot\_gazebo} package was copied into the workspace, also give the script's location:
+\begin{lstlisting}[language=bash]
+ros2 launch robot_gazebo fast_gazebo_scan.launch.py \
+  bridge_script:=/path/to/vision_pipeline/fast_scan_bridge.py
 \end{lstlisting}
 
 \subsection{3. Viewing in Unity Digital Twin}

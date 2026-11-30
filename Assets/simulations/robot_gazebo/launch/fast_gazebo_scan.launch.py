@@ -10,6 +10,7 @@ which starts Gazebo, robot_state_publisher and the image/camera_info bridge.
 import os
 import sys
 
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 from launch import LaunchDescription, LaunchService
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -19,7 +20,14 @@ POINTS_TOPIC = '/depth_cam/points'
 
 
 def find_bridge_script():
-    """Locate vision_pipeline/fast_scan_bridge.py above this file, '' if absent."""
+    """Locate fast_scan_bridge.py in the install space or the checkout, '' if absent."""
+    try:
+        installed = os.path.join(get_package_prefix('robot_gazebo'), 'lib', 'robot_gazebo', 'fast_scan_bridge.py')
+        if os.path.isfile(installed):
+            return installed
+    except PackageNotFoundError:
+        pass
+
     relative = os.path.join('vision_pipeline', 'fast_scan_bridge.py')
     directory = os.path.dirname(os.path.realpath(__file__))
     while True:

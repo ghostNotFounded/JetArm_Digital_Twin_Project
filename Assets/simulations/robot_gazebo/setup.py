@@ -4,6 +4,9 @@ from setuptools import find_packages, setup
 
 package_name = 'robot_gazebo'
 
+# Lives outside this package; present when building from the repository checkout
+bridge_scripts = glob(os.path.join('..', '..', '..', 'vision_pipeline', 'fast_scan_bridge.py'))
+
 setup(
     name=package_name,
     version='0.0.0',
@@ -15,6 +18,7 @@ setup(
         (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch', '*.*'))),
         (os.path.join('share', package_name, 'urdf'), glob(os.path.join('urdf', '*.*'))),
         (os.path.join('share', package_name, 'config'), glob(os.path.join('config', '*.*'))),
+        (os.path.join('lib', package_name), bridge_scripts),
         (os.path.join('share', package_name, 'worlds'), glob(os.path.join('worlds', '*.*'))),
 
         (os.path.join('share', package_name, 'meshes'), glob(os.path.join('meshes', '*.*'))),
