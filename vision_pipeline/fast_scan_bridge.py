@@ -18,6 +18,7 @@ Features:
 
 import sys
 import time
+import collections
 import math
 import random
 import socket
@@ -30,7 +31,7 @@ from typing import Optional, Tuple
 MAGIC_SYNC = b'\xBB\x5D'  # Sync header bytes (0x5C was the 8-bit chunk count protocol)
 DEFAULT_PORT = 9091
 GAZEBO_TOPIC = "/depth_cam/points"
-SOURCE_TIMEOUT_S = 1.0      # Silence after which another topic may take over
+SOURCE_TIMEOUT_S = 1.0      # Time without a usable frame before the fallback may stream
 RATE_TOLERANCE = 0.5        # Fraction of a period a frame may arrive early
 MAX_POINTS_PER_CHUNK = 150  # 10 + 150 * 9 bytes = 1360 bytes < standard MTU 1472
 DEFAULT_MAX_POINTS = 60000
@@ -39,7 +40,9 @@ SCALE_MM = 10000.0          # 0.1mm integer precision
 MIN_RANGE, MAX_RANGE = 0.15, 1.8   # Usable sensor range (m)
 WORKSPACE_MIN = np.array([-1.8, -1.8, -0.5], dtype=np.float32)  # Target-frame box (m)
 WORKSPACE_MAX = np.array([1.8, 1.8, 1.8], dtype=np.float32)
-TF_WAIT_S = 0.03            # Longest wait for the transform at a cloud's own stamp
+TF_WAIT_S = 0.12            # Longest wait, from arrival, for the transform at a cloud's stamp
+MAX_PENDING = 5             # Clouds held while waiting for TF (covers TF_WAIT_S at 30 Hz)
+CLOCK_RESET_S = 1.0         # A stamp this far in the past means the clock restarted
 WARN_INTERVAL_S = 2.0
 MAX_DENSE_CELLS = 1 << 25   # Largest voxel table (128 MB of int32) before sorting instead
 
@@ -91,9 +94,12 @@ class FastScanBridge:
         # Random start, so a restarted bridge does not reuse ids still buffered in Unity
         self.frame_id = random.randrange(0x10000)
         self.running = True
-        self.next_due = 0.0
+        self.next_due = {}
         self.active_topic = None
-        self.active_seen = 0.0
+        self.primary_streamed = -SOURCE_TIMEOUT_S
+        self.last_stamp = {}
+        self.pending = collections.deque(maxlen=MAX_PENDING)
+        self.pending_ready = threading.Condition()
         self.min_interval = 1.0 / rate_hz
 
         # ROS 2 state
@@ -102,55 +108,62 @@ class FastScanBridge:
         self.ros_thread = None
 
     def start_ros2(self):
-        """Initializes asynchronous ROS 2 subscriber thread."""
+        """Initializes the ROS 2 subscriber and processing threads."""
         try:
             import rclpy
             from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
             from rclpy.node import Node
             from sensor_msgs.msg import PointCloud2
             from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+        except ImportError as ex:
+            print(f"[\033[93mINFO\033[0m] Native ROS 2 not available ({ex}).")
+            return
 
-            if not rclpy.ok():
-                rclpy.init()
-
-            self.node = Node("fast_scan_bridge")
-            def spin(executor):
-                try:
-                    executor.spin()
-                except ExternalShutdownException:
-                    pass
-
-            if self.use_tf:
+        # From here on ROS 2 is installed: a failure must not turn into a synthetic scan
+        if self.use_tf:
+            try:
                 from tf2_ros import Buffer, TransformListener
-                # Own node and thread, so a callback waiting for TF cannot block TF itself
-                self.tf_node = Node("fast_scan_bridge_tf")
-                self.tf_buffer = Buffer()
-                self.tf_listener = TransformListener(self.tf_buffer, self.tf_node)
-                self.tf_executor = SingleThreadedExecutor()
-                self.tf_executor.add_node(self.tf_node)
-                threading.Thread(target=spin, args=(self.tf_executor,), daemon=True).start()
+            except ImportError as ex:
+                sys.exit(f"tf2_ros is not available ({ex}). Install it, or use --no-tf for a bare camera.")
 
-            qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
+        if not rclpy.ok():
+            rclpy.init()
 
-            # Subscribe to target topic
-            self._subscribe(PointCloud2, self.topic, qos)
-            
-            # Also listen to the Gazebo depth camera as fallback
-            if self.topic != GAZEBO_TOPIC:
-                self._subscribe(PointCloud2, GAZEBO_TOPIC, qos)
+        def spin(executor):
+            try:
+                executor.spin()
+            except ExternalShutdownException:
+                pass
 
-            self.ros_executor = SingleThreadedExecutor()
-            self.ros_executor.add_node(self.node)
-            self.ros_thread = threading.Thread(target=spin, args=(self.ros_executor,), daemon=True)
-            self.ros_thread.start()
-            self.has_ros2 = True
-            print(f"[\033[92mROS 2\033[0m] Subscribed to '{self.topic}' (fallback '{GAZEBO_TOPIC}')")
-        except Exception as ex:
-            print(f"[\033[93mINFO\033[0m] Native ROS 2 not active ({ex}). Running in standalone/playback streaming mode.")
-            self.has_ros2 = False
+        if self.use_tf:
+            # Own node and thread, so TF keeps arriving while large clouds are received
+            self.tf_node = Node("fast_scan_bridge_tf")
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self.tf_node)
+            self.tf_executor = SingleThreadedExecutor()
+            self.tf_executor.add_node(self.tf_node)
+            threading.Thread(target=spin, args=(self.tf_executor,), daemon=True).start()
+
+        self.node = Node("fast_scan_bridge")
+        qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self._subscribe(PointCloud2, self.topic, qos)
+        topics = f"'{self.topic}'"
+
+        # Fall back to the Gazebo depth camera. Not without TF: its axes differ from a real camera's
+        if self.use_tf and self.topic != GAZEBO_TOPIC:
+            self._subscribe(PointCloud2, GAZEBO_TOPIC, qos)
+            topics += f" (fallback '{GAZEBO_TOPIC}')"
+
+        threading.Thread(target=self._process_loop, daemon=True).start()
+        self.ros_executor = SingleThreadedExecutor()
+        self.ros_executor.add_node(self.node)
+        self.ros_thread = threading.Thread(target=spin, args=(self.ros_executor,), daemon=True)
+        self.ros_thread.start()
+        self.has_ros2 = True
+        print(f"[\033[92mROS 2\033[0m] Subscribed to {topics}")
 
     def _subscribe(self, msg_type, topic: str, qos):
-        self.node.create_subscription(msg_type, topic, lambda msg: self._ros_callback(msg, topic), qos)
+        self.node.create_subscription(msg_type, topic, lambda msg: self._enqueue(msg, topic), qos)
 
     def _warn(self, key: str, text: str):
         """Prints a warning, at most once per WARN_INTERVAL_S for each key."""
@@ -159,66 +172,91 @@ class FastScanBridge:
             self.last_warning[key] = now
             print(f"[\033[93mWARN\033[0m] {text}")
 
-    def _lookup_transform(self, header) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """Rotation and translation taking header.frame_id into the target frame."""
+    def _lookup_transform(self, header, deadline: float) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Rotation and translation taking header.frame_id into the target frame.
+
+        Waits until `deadline` (monotonic) for the transform at the cloud's own stamp.
+        """
         if not self.use_tf:
             return CAMERA_AXES[self.camera_axes], np.zeros(3, dtype=np.float32)
 
         from rclpy.time import Time
         from tf2_ros import TransformException
 
-        source = header.frame_id
-        stamp = Time.from_msg(header.stamp)
-        # tf2's own timeout polls every 20 ms, which is most of a frame
-        deadline = time.monotonic() + TF_WAIT_S
-        while (not self.tf_buffer.can_transform(self.target_frame, source, stamp)
-               and time.monotonic() < deadline):
-            time.sleep(0.001)
-        try:
-            tf = self.tf_buffer.lookup_transform(self.target_frame, source, stamp)
-        except TransformException:
+        source, stamp = header.frame_id, Time.from_msg(header.stamp)
+
+        # A stamp running backwards means the simulation or bag restarted. tf2 would
+        # reject all new transforms as old, so drop its history (static TF survives).
+        last = self.last_stamp.get(source)
+        self.last_stamp[source] = stamp
+        if last is not None and (last - stamp).nanoseconds > CLOCK_RESET_S * 1e9:
+            print("[\033[92mROS 2\033[0m] Clock went backwards; clearing TF history")
+            self.tf_buffer.clear()
+
+        while not self.tf_buffer.can_transform(self.target_frame, source, stamp):
             try:
-                tf = self.tf_buffer.lookup_transform(self.target_frame, source, Time())
-                self._warn("tf_stale", f"No TF at the stamp of '{source}' clouds; using the latest. "
-                                       "Points may lag while the arm moves.")
+                latest = self.tf_buffer.lookup_transform(self.target_frame, source, Time())
             except TransformException as ex:
                 self._warn("tf_missing", f"Dropping clouds: no TF {self.target_frame} <- '{source}' ({ex}). "
                                          "Start robot_state_publisher, or use --no-tf for a bare camera.")
                 return None
+            # Only worth waiting if TF is live and on the cloud's clock
+            lag = (stamp - Time.from_msg(latest.header.stamp)).nanoseconds / 1e9
+            if not 0 <= lag < TF_WAIT_S * 2 or time.monotonic() >= deadline:
+                self._warn("tf_stale", f"No TF at the stamp of '{source}' clouds ({lag:.3f}s newer than TF); "
+                                       "using the latest. Points may lag while the arm moves.")
+                tf = latest
+                break
+            time.sleep(0.001)
+        else:
+            tf = self.tf_buffer.lookup_transform(self.target_frame, source, stamp)
         q, t = tf.transform.rotation, tf.transform.translation
         return quaternion_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z], dtype=np.float32)
 
-    def _accept_source(self, topic: str, now: float) -> bool:
-        """Streams one topic at a time; another may take over once it goes silent."""
-        if topic != self.active_topic:
-            if self.active_topic is not None and now - self.active_seen < SOURCE_TIMEOUT_S:
-                return False
-            print(f"[\033[92mROS 2\033[0m] Streaming from '{topic}'")
-            self.active_topic = topic
-        self.active_seen = now
-        return True
+    def _source_allowed(self, topic: str, now: float) -> bool:
+        """The requested topic always wins; the fallback only fills in while it yields no frames."""
+        return topic == self.topic or now - self.primary_streamed >= SOURCE_TIMEOUT_S
 
-    def _frame_due(self, now: float) -> bool:
+    def _frame_due(self, topic: str, now: float) -> bool:
         """Rate limit against a running deadline, so arrival jitter does not drop frames."""
-        if now < self.next_due - RATE_TOLERANCE * self.min_interval:
+        due = self.next_due.get(topic, 0.0)
+        if now < due - RATE_TOLERANCE * self.min_interval:
             return False
         # Advance by one period to keep the average rate; restart after a gap
-        self.next_due = max(self.next_due, now - self.min_interval) + self.min_interval
+        self.next_due[topic] = max(due, now - self.min_interval) + self.min_interval
         return True
 
-    def _ros_callback(self, msg, topic):
-        """High-speed vectorized PointCloud2 unpacker."""
-        t_start = time.perf_counter()
+    def _enqueue(self, msg, topic):
+        """Subscription callback: hands the cloud to the processing thread."""
         now = time.monotonic()
-        if not self._accept_source(topic, now) or not self._frame_due(now):
-            return
+        if self._source_allowed(topic, now) and self._frame_due(topic, now):
+            with self.pending_ready:
+                self.pending.append((msg, topic, now))   # drops the oldest when full
+                self.pending_ready.notify()
+
+    def _process_loop(self):
+        while self.running:
+            with self.pending_ready:
+                self.pending_ready.wait_for(lambda: self.pending)
+                msg, topic, arrival = self.pending.popleft()
+            if self._source_allowed(topic, time.monotonic()) and self._process_cloud(msg, arrival):
+                now = time.monotonic()
+                if topic == self.topic:
+                    self.primary_streamed = now
+                if topic != self.active_topic:
+                    self.active_topic = topic
+                    print(f"[\033[92mROS 2\033[0m] Streaming from '{topic}'")
+
+    def _process_cloud(self, msg, arrival: float) -> bool:
+        """High-speed vectorized PointCloud2 unpacker. True if a frame was streamed."""
+        t_start = time.perf_counter()
 
         # Fast byte buffer extraction using numpy structured array
         try:
             point_step = msg.point_step
             num_points = msg.width * msg.height
             if num_points == 0:
-                return
+                return False
 
             # Find field offsets
             offset_x = 0
@@ -243,10 +281,12 @@ class FastScanBridge:
             y = field(offset_y, end + 'f4')
             z = field(offset_z, end + 'f4')
 
-            transform = self._lookup_transform(msg.header)
+            t_tf = time.perf_counter()
+            transform = self._lookup_transform(msg.header, arrival + TF_WAIT_S)
             if transform is None:
-                return
+                return False
             rotation, translation = transform
+            t_start += time.perf_counter() - t_tf   # waiting for TF is not processing
 
             # Sensor range filter (NaN and inf compare false), independent of axis convention
             with np.errstate(invalid='ignore', over='ignore'):
@@ -264,7 +304,7 @@ class FastScanBridge:
             pts = xyz.T
 
             if len(pts) == 0:
-                return
+                return False
 
             # Colors
             if offset_rgb != -1:
@@ -288,9 +328,11 @@ class FastScanBridge:
             sent = self.stream_point_cloud(pts_decimated, cols_decimated)
             dt_ms = (time.perf_counter() - t_start) * 1000.0
             print(f"[\033[92mFAST SCAN\033[0m] Frame {self.frame_id}: {sent} points streamed | Processing: {dt_ms:.2f}ms")
+            return True
 
         except Exception as e:
             print(f"Scan unpack error: {e}")
+            return False
 
     @staticmethod
     def voxel_grid_filter(points: np.ndarray, colors: np.ndarray, voxel_size: float) -> Tuple[np.ndarray, np.ndarray]:

@@ -49,7 +49,9 @@ def launch_setup(context):
                         ' sim_ign:=', sim_ign
                     ]
                 ),
-                'use_sim_time': use_sim_time
+                'use_sim_time': use_sim_time,
+                # Depth clouds are placed with TF, so it must outpace the 30 Hz camera
+                'publish_frequency': 100.0
 
             }
         ],  
